@@ -13,8 +13,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 )
 
 const resultsConfigMapName = "sb-bench-results"
@@ -38,6 +36,9 @@ type benchmarkJob struct {
 	pvcName       string
 	poolName      string
 	keepPool      bool
+	// active is true from registration until the run's goroutine has returned and
+	// cleaned up, also after a cancel. It holds the one-benchmark-at-a-time lock.
+	active bool
 }
 
 // benchmarks tracks all in-flight benchmark jobs (rados + fio).
@@ -46,23 +47,84 @@ var benchmarks = struct {
 	m map[string]*benchmarkJob
 }{m: make(map[string]*benchmarkJob)}
 
+// startBenchmark registers job unless another benchmark is still active (running,
+// or still cleaning up after it ended or was cancelled). The check and the insert
+// happen under one lock, so two requests at the same moment can't both start. It
+// returns the active benchmark's type when it refuses.
+func startBenchmark(job *benchmarkJob) (runningType string, ok bool) {
+	benchmarks.Lock()
+	defer benchmarks.Unlock()
+	for _, other := range benchmarks.m {
+		other.mu.Lock()
+		active, bt := other.active, other.BenchmarkType
+		other.mu.Unlock()
+		if active {
+			return bt, false
+		}
+	}
+	job.active = true
+	benchmarks.m[job.ID] = job
+	return "", true
+}
+
+// begin moves a run from pending to running. It returns false when the run was
+// cancelled before its goroutine started, which then returns at once.
+func (j *benchmarkJob) begin() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.Status != "pending" {
+		return false
+	}
+	j.Status = "running"
+	return true
+}
+
+// release ends the run's hold on the one-benchmark lock. The run goroutine defers
+// it first, so it runs after all of the run's cleanup.
+func (j *benchmarkJob) release() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.active = false
+}
+
+// finished reports whether the run already ended (completed, failed or cancelled).
+// A run's end state is final: a poll that was under way when the user cancelled
+// must not turn "cancelled" into "failed" or "completed". Callers hold j.mu.
+func (j *benchmarkJob) finished() bool {
+	return j.Status != "pending" && j.Status != "running"
+}
+
 func (j *benchmarkJob) fail(msg string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.finished() {
+		log.Printf("benchmark %s already %s; ignoring failure: %s", j.ID, j.Status, msg)
+		return
+	}
 	j.Status = "failed"
 	j.Error = msg
+	j.Progress = ""
 	log.Printf("benchmark %s failed: %s", j.ID, msg)
 }
 
+// setProgress sets the progress text of a run that is still going; a finished run
+// (including a cancelled one whose goroutine hasn't noticed yet) keeps none.
 func (j *benchmarkJob) setProgress(msg string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.finished() {
+		return
+	}
 	j.Progress = msg
 }
 
 func (j *benchmarkJob) complete(result map[string]interface{}, logs string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.finished() {
+		log.Printf("benchmark %s already %s; not saving its result", j.ID, j.Status)
+		return
+	}
 	j.Status = "completed"
 	j.Result = result
 	j.Logs = logs
@@ -106,14 +168,9 @@ func filterLiveLogLines(lines []string) []string {
 // storeResult persists a benchmark result to the sb-bench-results ConfigMap.
 func storeResult(id, benchType, description string, result map[string]interface{}, logs string) {
 	ctx := context.Background()
-	config, err := rest.InClusterConfig()
+	clientset, _, err := kubeClients()
 	if err != nil {
-		log.Printf("storeResult: in-cluster config: %v", err)
-		return
-	}
-	clientset, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		log.Printf("storeResult: kubernetes client: %v", err)
+		log.Printf("storeResult: %v", err)
 		return
 	}
 
@@ -231,12 +288,7 @@ func handleBenchmarkLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := context.Background()
-	config, err := rest.InClusterConfig()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "in-cluster config error")
-		return
-	}
-	clientset, err := kubernetes.NewForConfig(config)
+	clientset, _, err := kubeClients()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "kubernetes client error")
 		return
@@ -331,63 +383,22 @@ func handleCancelBenchmark(w http.ResponseWriter, r *http.Request) {
 	}
 	job.Status = "cancelled"
 	job.Error = "Cancelled by user"
+	job.Progress = ""
 	job.mu.Unlock()
 
+	// The run's goroutine sees the cancelled context, removes what it created and
+	// only then releases the one-benchmark lock.
 	if job.cancelFunc != nil {
 		job.cancelFunc()
 	}
 
-	go cleanupBenchmarkResources(job)
-
 	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
-}
-
-// cleanupBenchmarkResources removes K8s resources created by a benchmark.
-func cleanupBenchmarkResources(job *benchmarkJob) {
-	ctx := context.Background()
-	config, err := rest.InClusterConfig()
-	if err != nil {
-		log.Printf("cleanup: config error: %v", err)
-		return
-	}
-	clientset, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		log.Printf("cleanup: client error: %v", err)
-		return
-	}
-
-	namespace := job.jobNamespace
-	if namespace == "" {
-		namespace = envOrDefault("NAMESPACE", "oct-storage-bench")
-	}
-	propagation := metav1.DeletePropagationBackground
-
-	if job.jobName != "" {
-		_ = clientset.BatchV1().Jobs(namespace).Delete(ctx, job.jobName, metav1.DeleteOptions{
-			PropagationPolicy: &propagation,
-		})
-		log.Printf("cleanup: deleted job %s in %s", job.jobName, namespace)
-	}
-
-	if job.pvcName != "" {
-		_ = clientset.CoreV1().PersistentVolumeClaims(namespace).Delete(ctx, job.pvcName, metav1.DeleteOptions{})
-		log.Printf("cleanup: deleted pvc %s", job.pvcName)
-	}
-
-	if job.poolName != "" && !job.keepPool {
-		cleanupTestPool(job.poolName)
-	}
 }
 
 // handleListResults returns all stored benchmark results from the ConfigMap.
 func handleListResults(w http.ResponseWriter, _ *http.Request) {
 	ctx := context.Background()
-	config, err := rest.InClusterConfig()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "in-cluster config error")
-		return
-	}
-	clientset, err := kubernetes.NewForConfig(config)
+	clientset, _, err := kubeClients()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "kubernetes client error")
 		return
@@ -417,12 +428,7 @@ func handleDeleteResult(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := context.Background()
-	config, err := rest.InClusterConfig()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "in-cluster config error")
-		return
-	}
-	clientset, err := kubernetes.NewForConfig(config)
+	clientset, _, err := kubeClients()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "kubernetes client error")
 		return

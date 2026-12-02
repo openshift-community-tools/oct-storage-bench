@@ -43,6 +43,7 @@ import {
   getBenchmarkStatus,
   cancelBenchmark,
 } from '../utils/benchmark-api';
+import { errorStatus, errorText } from '../utils/http';
 import BenchmarkResults from './BenchmarkResults';
 import LiveOutput from './LiveOutput';
 
@@ -78,6 +79,7 @@ const FioBenchPanel: FC<FioBenchPanelProps> = ({
   const [elapsed, setElapsed] = useState(0);
   const [progressPct, setProgressPct] = useState(0);
   const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const pollRef = useRef<number | null>(null);
 
   // Keeps LiveOutput rendered after the benchmark finishes
@@ -95,7 +97,7 @@ const FioBenchPanel: FC<FioBenchPanelProps> = ({
           setConfig((prev) => ({ ...prev, storageClass: scs[0].name }));
         }
       })
-      .catch((err) => setScError(String(err)))
+      .catch((err) => setScError(errorText(err)))
       .finally(() => setScLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -137,6 +139,7 @@ const FioBenchPanel: FC<FioBenchPanelProps> = ({
     setElapsed(0);
     setProgressPct(0);
     setCancelling(false);
+    setCancelError(null);
     onBenchmarkStarted();
 
     let benchId: string | null = null;
@@ -193,7 +196,7 @@ const FioBenchPanel: FC<FioBenchPanelProps> = ({
       }
       onRunComplete(run);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
       onBenchmarkStopped();
     } finally {
       setRunning(false);
@@ -202,6 +205,7 @@ const FioBenchPanel: FC<FioBenchPanelProps> = ({
       setProgressPct(0);
       setElapsed(0);
       setCancelling(false);
+      setCancelError(null);
       onBenchmarkStopped();
     }
   }, [config, customEnabled, customConfig, description, onRunComplete, onBenchmarkStarted, onBenchmarkStopped]);
@@ -209,10 +213,16 @@ const FioBenchPanel: FC<FioBenchPanelProps> = ({
   const handleCancel = useCallback(async () => {
     if (!runningId) return;
     setCancelling(true);
+    setCancelError(null);
     try {
       await cancelBenchmark(runningId);
-    } catch {
-      // The poll loop will pick up the status change
+      // The poll loop picks up the status change.
+    } catch (err) {
+      // 409: the run has already ended; the poll loop picks that up.
+      if (errorStatus(err) === 409) return;
+      // Still running (for example, no permission to cancel): say why.
+      setCancelError(errorText(err));
+      setCancelling(false);
     }
   }, [runningId]);
 
@@ -499,6 +509,17 @@ const FioBenchPanel: FC<FioBenchPanelProps> = ({
             <pre style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: '20rem', overflow: 'auto' }}>
               {error}
             </pre>
+          </Alert>
+        )}
+
+        {cancelError && (
+          <Alert
+            variant="danger"
+            isInline
+            title={t('Could not cancel the benchmark')}
+            actionClose={<AlertActionCloseButton onClose={() => setCancelError(null)} />}
+          >
+            {cancelError}
           </Alert>
         )}
 

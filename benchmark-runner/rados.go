@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"regexp"
@@ -15,7 +17,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 )
 
 const radosDuration = 30
@@ -23,7 +24,6 @@ const radosDuration = 30
 // RadosBenchRequest is the JSON body for POST /api/v1/bench/rados.
 type RadosBenchRequest struct {
 	PoolName    string   `json:"poolName"`
-	PgCount     int      `json:"pgCount"`
 	ObjectSize  string   `json:"objectSize"`
 	Threads     int      `json:"threads"`
 	Tests       []string `json:"tests"`
@@ -33,13 +33,14 @@ type RadosBenchRequest struct {
 
 // RadosTestResult holds parsed rados bench output for one test mode.
 type RadosTestResult struct {
-	Mode            string  `json:"mode"`
-	ThroughputMBs   float64 `json:"throughputMBs"`
-	IOPS            float64 `json:"iops"`
-	AvgLatencyMs    float64 `json:"avgLatencyMs"`
-	StddevLatencyMs float64 `json:"stddevLatencyMs"`
-	MinLatencyMs    float64 `json:"minLatencyMs"`
-	MaxLatencyMs    float64 `json:"maxLatencyMs"`
+	Mode          string  `json:"mode"`
+	ThroughputMBs float64 `json:"throughputMBs"`
+	IOPS          float64 `json:"iops"`
+	AvgLatencyMs  float64 `json:"avgLatencyMs"`
+	// StddevLatencyMs is nil when rados doesn't print it (seq and rand don't).
+	StddevLatencyMs *float64 `json:"stddevLatencyMs,omitempty"`
+	MinLatencyMs    float64  `json:"minLatencyMs"`
+	MaxLatencyMs    float64  `json:"maxLatencyMs"`
 }
 
 // toolboxImage is the Rook/Ceph toolbox image used for RADOS bench jobs.
@@ -49,7 +50,7 @@ var toolboxImage = envOrDefault("RADOS_TOOLBOX_IMAGE", "quay.io/ceph/ceph:v20")
 // rook-ceph-tools (simple NAD ref) then OSD pods (JSON array with public +
 // cluster networks). Returns the annotation map for the bench pod template,
 // or nil when Multus is not in use.
-func cephMultusAnnotation(ctx context.Context, clientset *kubernetes.Clientset, cephNS string) map[string]string {
+func cephMultusAnnotation(ctx context.Context, clientset kubernetes.Interface, cephNS string) map[string]string {
 	// Prefer rook-ceph-tools: its annotation is a simple "ns/name" string
 	// referencing only the public network.
 	tools, err := clientset.CoreV1().Pods(cephNS).List(ctx, metav1.ListOptions{
@@ -103,33 +104,14 @@ func cephMultusAnnotation(ctx context.Context, clientset *kubernetes.Clientset, 
 }
 
 func handleStartRadosBench(w http.ResponseWriter, r *http.Request) {
-	if running, bt, _ := isAnyBenchmarkRunning(); running {
-		writeError(w, http.StatusConflict,
-			fmt.Sprintf("A %s benchmark is already running. Wait for it to complete before starting another.", bt))
-		return
-	}
-
 	var req RadosBenchRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-
-	if len(req.Tests) == 0 {
-		writeError(w, http.StatusBadRequest, "no tests specified")
+	if err := validateRadosRequest(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
-	}
-	if req.PoolName == "" {
-		req.PoolName = "bench-test"
-	}
-	if req.PgCount <= 0 {
-		req.PgCount = 64
-	}
-	if req.ObjectSize == "" {
-		req.ObjectSize = "4M"
-	}
-	if req.Threads <= 0 {
-		req.Threads = 16
 	}
 
 	cephNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
@@ -150,9 +132,12 @@ func handleStartRadosBench(w http.ResponseWriter, r *http.Request) {
 		keepPool:      req.KeepPool,
 	}
 
-	benchmarks.Lock()
-	benchmarks.m[id] = job
-	benchmarks.Unlock()
+	if bt, ok := startBenchmark(job); !ok {
+		cancel()
+		writeError(w, http.StatusConflict,
+			fmt.Sprintf("A %s benchmark is already running. Wait for it to complete before starting another.", bt))
+		return
+	}
 
 	go runRadosBench(job, req)
 
@@ -163,20 +148,16 @@ func handleStartRadosBench(w http.ResponseWriter, r *http.Request) {
 }
 
 func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
-	job.mu.Lock()
-	job.Status = "running"
-	job.mu.Unlock()
+	defer job.release()
+	if !job.begin() {
+		return
+	}
 	job.setProgress("Initializing RADOS benchmark...")
 
 	ctx := job.ctx
-	config, err := rest.InClusterConfig()
+	clientset, _, err := kubeClients()
 	if err != nil {
-		job.fail(fmt.Sprintf("in-cluster config: %v", err))
-		return
-	}
-	clientset, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		job.fail(fmt.Sprintf("kubernetes client: %v", err))
+		job.fail(err.Error())
 		return
 	}
 
@@ -188,20 +169,44 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 	jobNS := cephNS
 	multusAnn := cephMultusAnnotation(ctx, clientset, cephNS)
 
-	// Step 1: Set up Ceph config (ConfigMap in cephNS alongside the Job)
+	// Step 1: Set up Ceph config (a Secret in cephNS alongside the Job). It holds the
+	// admin keyring, so it is deleted whenever this run ends: success, failure,
+	// timeout or cancel. Not cancellable, so a Secret that was created always gets
+	// its deferred delete.
 	job.setProgress("Setting up Ceph configuration...")
-	if err := ensureCephConfig(ctx, clientset, cephNS); err != nil {
+	secretUID, err := ensureCephConfig(context.Background(), clientset, cephNS)
+	if err != nil {
 		job.fail(fmt.Sprintf("Ceph config setup failed: %v. The rook-ceph-mon secret must exist in %s.", err, cephNS))
 		return
 	}
+	defer deleteCephConfig(clientset, cephNS, secretUID)
 
 	if job.isCancelled() {
 		return
 	}
 
+	// From here on the run removes its Job and test pool (unless kept) however it
+	// ends, also when cancelled (even during the pool's creation), and keeps the
+	// one-benchmark lock until then. The Ceph config Secret goes after them.
+	cleanedUp := false
+	cleanupRun := func() {
+		if cleanedUp {
+			return
+		}
+		cleanedUp = true
+		propagation := metav1.DeletePropagationBackground
+		_ = clientset.BatchV1().Jobs(jobNS).Delete(context.Background(), job.ID, metav1.DeleteOptions{
+			PropagationPolicy: &propagation,
+		})
+		if !req.KeepPool {
+			cleanupTestPool(req.PoolName)
+		}
+	}
+	defer cleanupRun()
+
 	// Step 2: Create test pool
-	job.setProgress(fmt.Sprintf("Creating test pool '%s' (PG count: %d)...", req.PoolName, req.PgCount))
-	if err := createTestPool(req.PoolName, req.PgCount); err != nil {
+	job.setProgress(fmt.Sprintf("Creating test pool '%s'...", req.PoolName))
+	if err := createTestPool(req.PoolName); err != nil {
 		if !strings.Contains(err.Error(), "already exists") {
 			job.fail(fmt.Sprintf("Failed to create test pool: %v", err))
 			return
@@ -229,35 +234,14 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 	// Step 4: Build and run the RADOS bench Job
 	job.setProgress("Creating RADOS benchmark job...")
 
-	var commands []string
-	for _, test := range req.Tests {
-		switch test {
-		case "write":
-			commands = append(commands,
-				fmt.Sprintf("echo '=== RADOS WRITE ===' && rados bench -p %s %d write --no-cleanup -t %d -b %s 2>&1",
-					req.PoolName, radosDuration, req.Threads, req.ObjectSize))
-		case "seq":
-			commands = append(commands,
-				fmt.Sprintf("echo '=== RADOS SEQ ===' && rados bench -p %s %d seq -t %d 2>&1",
-					req.PoolName, radosDuration, req.Threads))
-		case "rand":
-			commands = append(commands,
-				fmt.Sprintf("echo '=== RADOS RAND ===' && rados bench -p %s %d rand -t %d 2>&1",
-					req.PoolName, radosDuration, req.Threads))
-		}
-	}
-	commands = append(commands, fmt.Sprintf("rados -p %s cleanup 2>&1 || true", req.PoolName))
-
-	fullCmd := strings.Join(commands, " && ")
-
 	backoff := int32(0)
 	jobObj := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      job.ID,
 			Namespace: jobNS,
 			Labels: map[string]string{
-				"app.kubernetes.io/part-of":   "oct-storage-bench",
-				"oct-storage-bench/bench-id":  job.ID,
+				"app.kubernetes.io/part-of":  "oct-storage-bench",
+				"oct-storage-bench/bench-id": job.ID,
 			},
 		},
 		Spec: batchv1.JobSpec{
@@ -272,7 +256,7 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 						{
 							Name:    "rados-bench",
 							Image:   toolboxImage,
-							Command: []string{"/bin/bash", "-c", fullCmd},
+							Command: radosCommand(req),
 							VolumeMounts: []corev1.VolumeMount{
 								{
 									Name:      "ceph-config",
@@ -286,10 +270,8 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 						{
 							Name: "ceph-config",
 							VolumeSource: corev1.VolumeSource{
-								ConfigMap: &corev1.ConfigMapVolumeSource{
-									LocalObjectReference: corev1.LocalObjectReference{
-										Name: "ceph-bench-config",
-									},
+								Secret: &corev1.SecretVolumeSource{
+									SecretName: cephConfigName,
 									Items: []corev1.KeyToPath{
 										{Key: "ceph.conf", Path: "ceph.conf"},
 										{Key: "ceph.client.admin.keyring", Path: "ceph.client.admin.keyring"},
@@ -306,9 +288,6 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 	_, err = clientset.BatchV1().Jobs(jobNS).Create(ctx, jobObj, metav1.CreateOptions{})
 	if err != nil {
 		job.fail(fmt.Sprintf("create job: %v", err))
-		if !req.KeepPool {
-			cleanupTestPool(req.PoolName)
-		}
 		return
 	}
 
@@ -316,11 +295,18 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 	job.setProgress(fmt.Sprintf("Running RADOS bench (0/%d tests)...", totalTests))
 
 	// Step 5: Poll job completion
+	timeout := benchTimeout(radosDuration*totalTests, totalTests)
+	deadline := time.Now().Add(timeout)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(5 * time.Second):
+		case <-time.After(pollInterval):
+		}
+
+		if time.Now().After(deadline) {
+			job.fail(collectJobErrorDetails(clientset, jobNS, job.ID, timeoutMessage(timeout, jobNS, job.ID)))
+			return
 		}
 
 		elapsed := int(time.Since(job.StartedAt).Seconds())
@@ -334,88 +320,72 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 		k8sJob, err := clientset.BatchV1().Jobs(jobNS).Get(ctx, job.ID, metav1.GetOptions{})
 		if err != nil {
 			job.fail(fmt.Sprintf("get job: %v", err))
-			if !req.KeepPool {
-				cleanupTestPool(req.PoolName)
-			}
 			return
 		}
 
-		if k8sJob.Status.Succeeded > 0 {
+		if _, failed := jobFailure(k8sJob); k8sJob.Status.Succeeded > 0 || failed {
 			job.setProgress("Collecting results...")
-			logs := collectJobLogs(clientset, jobNS, job.ID)
+			logs, logErr := collectJobLogs(clientset, jobNS, job.ID)
+			var results []RadosTestResult
+			var radosErr error
+			if logErr != nil {
+				radosErr = fmt.Errorf("could not read the Job's output: %v", logErr)
+			} else {
+				results, radosErr = parseRadosOutput(logs, req.Tests)
+			}
+			// Work out the error while the pod still exists.
+			errMsg := jobOutcomeError(clientset, jobNS, job.ID, k8sJob, radosErr,
+				logErr == nil && strings.Contains(logs, radosMarker))
 
-			results := parseRadosOutput(logs, req.Tests)
+			// Clean up before finishing: complete() and fail() clear the progress
+			// text, so a finished run never shows "Cleaning up test pool...".
+			if !req.KeepPool {
+				job.setProgress("Cleaning up test pool...")
+			}
+			cleanupRun()
+			if errMsg != "" {
+				job.fail(errMsg)
+				return
+			}
 			job.complete(map[string]interface{}{
 				"type":    "rados",
 				"config":  req,
 				"results": results,
 			}, logs)
-
-			propagation := metav1.DeletePropagationBackground
-			_ = clientset.BatchV1().Jobs(jobNS).Delete(ctx, job.ID, metav1.DeleteOptions{
-				PropagationPolicy: &propagation,
-			})
-
-			if !req.KeepPool {
-				job.setProgress("Cleaning up test pool...")
-				cleanupTestPool(req.PoolName)
-			}
 			return
-		}
-
-		for _, cond := range k8sJob.Status.Conditions {
-			if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
-				errMsg := collectJobErrorDetails(clientset, jobNS, job.ID, cond.Message)
-				job.fail(fmt.Sprintf("job failed: %s", errMsg))
-				propagation := metav1.DeletePropagationBackground
-				_ = clientset.BatchV1().Jobs(jobNS).Delete(ctx, job.ID, metav1.DeleteOptions{
-					PropagationPolicy: &propagation,
-				})
-				if !req.KeepPool {
-					cleanupTestPool(req.PoolName)
-				}
-				return
-			}
 		}
 	}
 }
 
 // collectJobLogs reads stdout from the first pod of a Job.
-func collectJobLogs(clientset *kubernetes.Clientset, namespace, jobName string) string {
+func collectJobLogs(clientset kubernetes.Interface, namespace, jobName string) (string, error) {
 	ctx := context.Background()
 	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: fmt.Sprintf("job-name=%s", jobName),
 	})
-	if err != nil || len(pods.Items) == 0 {
-		return ""
-	}
-	logReq := clientset.CoreV1().Pods(namespace).GetLogs(pods.Items[0].Name, &corev1.PodLogOptions{})
-	logStream, err := logReq.Stream(ctx)
 	if err != nil {
-		return ""
+		return "", err
+	}
+	if len(pods.Items) == 0 {
+		return "", fmt.Errorf("no pod found for Job %s/%s", namespace, jobName)
+	}
+	logStream, err := clientset.CoreV1().Pods(namespace).GetLogs(pods.Items[0].Name, &corev1.PodLogOptions{}).Stream(ctx)
+	if err != nil {
+		return "", err
 	}
 	defer logStream.Close()
-
-	var logBuf []byte
-	buf := make([]byte, 4096)
-	for {
-		n, readErr := logStream.Read(buf)
-		if n > 0 {
-			logBuf = append(logBuf, buf[:n]...)
-		}
-		if readErr != nil {
-			break
-		}
+	logBuf, err := io.ReadAll(logStream)
+	if err != nil {
+		return "", err
 	}
 	// Normalize \r (FIO ETA progress) to \n so lines render correctly in
 	// stored logs and live output.
 	s := strings.ReplaceAll(string(logBuf), "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	return s
+	return strings.ReplaceAll(s, "\r", "\n"), nil
 }
 
 // collectJobErrorDetails gathers error information from the Job's pod.
-func collectJobErrorDetails(clientset *kubernetes.Clientset, namespace, jobName, condMsg string) string {
+func collectJobErrorDetails(clientset kubernetes.Interface, namespace, jobName, condMsg string) string {
 	ctx := context.Background()
 	errMsg := condMsg
 	pods, podErr := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
@@ -462,54 +432,81 @@ func sleepMs(ms int) {
 	time.Sleep(time.Duration(ms) * time.Millisecond)
 }
 
+// radosMarker starts each test's section in the Job's output ("=== RADOS WRITE ===").
+const radosMarker = "=== RADOS "
+
 // parseRadosOutput parses rados bench stdout into structured results.
-func parseRadosOutput(output string, tests []string) []RadosTestResult {
+//
+// The error is non-nil when any test failed: its section is missing, or it has no
+// bandwidth summary or no I/O. It names each failed test with the last lines rados
+// printed (its error message), so the run fails instead of showing missing numbers.
+func parseRadosOutput(output string, tests []string) ([]RadosTestResult, error) {
 	var results []RadosTestResult
-	sections := splitRadosSections(output)
+	var failures []string
+	sections := strings.Split(output, radosMarker)
 
 	for _, t := range tests {
 		result := RadosTestResult{Mode: t}
-		var section string
-		switch t {
-		case "write":
-			section = findSection(sections, "WRITE", "write")
-		case "seq":
-			section = findSection(sections, "SEQ", "seq")
-		case "rand":
-			section = findSection(sections, "RAND", "rand")
-		}
-		if section != "" {
+		section, found := findSection(sections, strings.ToUpper(t))
+		switch {
+		case !found:
+			failures = append(failures, t+": rados printed no output for this test")
+		case !throughputRe.MatchString(section):
+			failures = append(failures, t+": rados bench failed"+radosMessages(section))
+		default:
 			parseRadosSection(section, &result)
+			if result.ThroughputMBs == 0 && result.IOPS == 0 {
+				failures = append(failures, t+": rados bench completed no I/O"+radosMessages(section))
+			}
 		}
 		results = append(results, result)
 	}
 
-	log.Printf("rados output (%d bytes), parsed %d results", len(output), len(results))
-	return results
+	log.Printf("rados output (%d bytes), parsed %d results, %d failed", len(output), len(results), len(failures))
+	if len(failures) > 0 {
+		return results, errors.New("rados bench failed:\n" + strings.Join(failures, "\n"))
+	}
+	return results, nil
 }
 
-func splitRadosSections(output string) []string {
-	return strings.Split(output, "=== RADOS ")
-}
-
-func findSection(sections []string, markers ...string) string {
+// findSection returns the output of the test whose marker is "=== RADOS <name> ===".
+func findSection(sections []string, name string) (string, bool) {
 	for _, sec := range sections {
-		for _, m := range markers {
-			if strings.Contains(strings.ToUpper(sec), strings.ToUpper(m)) {
-				return sec
-			}
+		if rest, ok := strings.CutPrefix(sec, name+" ==="); ok {
+			return rest, true
 		}
 	}
-	return ""
+	return "", false
+}
+
+// radosMessages is the last few lines a failed test printed (rados prints its error
+// last), each on its own indented line.
+func radosMessages(section string) string {
+	var lines []string
+	for _, l := range strings.Split(section, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, truncStr(l, 300))
+		}
+	}
+	if len(lines) > 3 {
+		lines = lines[len(lines)-3:]
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "\n  " + strings.Join(lines, "\n  ")
 }
 
 var (
-	throughputRe = regexp.MustCompile(`Bandwidth\s*\(MB/se?c?\)\s*:\s*([\d.]+)`)
-	iopsRe       = regexp.MustCompile(`Average IOPS\s*:\s*([\d.]+)`)
-	avgLatRe     = regexp.MustCompile(`Average Latency\(s\)\s*:\s*([\d.]+)`)
-	stddevLatRe  = regexp.MustCompile(`Stddev Latency\(s\)\s*:\s*([\d.]+)`)
-	maxLatRe     = regexp.MustCompile(`Max latency\(s\)\s*:\s*([\d.]+)`)
-	minLatRe     = regexp.MustCompile(`Min latency\(s\)\s*:\s*([\d.]+)`)
+	// radosNum is a number as rados prints it, also in exponent form for small
+	// values ("Min latency(s): 9.1977e-05").
+	radosNum     = `([0-9.]+(?:[eE][-+]?[0-9]+)?)`
+	throughputRe = regexp.MustCompile(`Bandwidth\s*\(MB/se?c?\)\s*:\s*` + radosNum)
+	iopsRe       = regexp.MustCompile(`Average IOPS\s*:\s*` + radosNum)
+	avgLatRe     = regexp.MustCompile(`Average Latency\(s\)\s*:\s*` + radosNum)
+	stddevLatRe  = regexp.MustCompile(`Stddev Latency\(s\)\s*:\s*` + radosNum)
+	maxLatRe     = regexp.MustCompile(`Max latency\(s\)\s*:\s*` + radosNum)
+	minLatRe     = regexp.MustCompile(`Min latency\(s\)\s*:\s*` + radosNum)
 )
 
 func parseRadosSection(section string, result *RadosTestResult) {
@@ -525,7 +522,8 @@ func parseRadosSection(section string, result *RadosTestResult) {
 	}
 	if m := stddevLatRe.FindStringSubmatch(section); len(m) > 1 {
 		v, _ := strconv.ParseFloat(m[1], 64)
-		result.StddevLatencyMs = v * 1000
+		ms := v * 1000
+		result.StddevLatencyMs = &ms
 	}
 	if m := maxLatRe.FindStringSubmatch(section); len(m) > 1 {
 		v, _ := strconv.ParseFloat(m[1], 64)

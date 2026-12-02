@@ -21,7 +21,7 @@ import {
   RadosTestMode,
   BenchmarkRun,
   RADOS_DEFAULTS,
-  PG_COUNT_OPTIONS,
+  toggleRadosTest,
   RADOS_OBJECT_SIZE_OPTIONS,
   RADOS_THREAD_OPTIONS,
 } from '../utils/benchmark-types';
@@ -30,6 +30,7 @@ import {
   getBenchmarkStatus,
   cancelBenchmark,
 } from '../utils/benchmark-api';
+import { errorStatus, errorText } from '../utils/http';
 import BenchmarkResults from './BenchmarkResults';
 import LiveOutput from './LiveOutput';
 
@@ -60,18 +61,14 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
   const [elapsed, setElapsed] = useState(0);
   const [progressPct, setProgressPct] = useState(0);
   const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const pollRef = useRef<number | null>(null);
 
   // Keeps LiveOutput rendered after the benchmark finishes
   const [completedBenchId, setCompletedBenchId] = useState<string | null>(null);
 
   const toggleTest = useCallback((mode: RadosTestMode, checked: boolean) => {
-    setConfig((prev) => ({
-      ...prev,
-      tests: checked
-        ? [...prev.tests, mode]
-        : prev.tests.filter((m) => m !== mode),
-    }));
+    setConfig((prev) => ({ ...prev, tests: toggleRadosTest(prev.tests, mode, checked) }));
   }, []);
 
   const handleRun = useCallback(async () => {
@@ -82,6 +79,7 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
     setElapsed(0);
     setProgressPct(0);
     setCancelling(false);
+    setCancelError(null);
     onBenchmarkStarted();
 
     let benchId: string | null = null;
@@ -131,7 +129,7 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
       }
       onRunComplete(run);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
       onBenchmarkStopped();
     } finally {
       setRunning(false);
@@ -140,6 +138,7 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
       setProgressPct(0);
       setElapsed(0);
       setCancelling(false);
+      setCancelError(null);
       onBenchmarkStopped();
     }
   }, [config, description, onRunComplete, onBenchmarkStarted, onBenchmarkStopped]);
@@ -147,10 +146,16 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
   const handleCancel = useCallback(async () => {
     if (!runningId) return;
     setCancelling(true);
+    setCancelError(null);
     try {
       await cancelBenchmark(runningId);
-    } catch {
-      // The poll loop will pick up the status change
+      // The poll loop picks up the status change.
+    } catch (err) {
+      // 409: the run has already ended; the poll loop picks that up.
+      if (errorStatus(err) === 409) return;
+      // Still running (for example, no permission to cancel): say why.
+      setCancelError(errorText(err));
+      setCancelling(false);
     }
   }, [runningId]);
 
@@ -180,21 +185,6 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
               setConfig((prev) => ({ ...prev, poolName: val }))
             }
           />
-        </FormGroup>
-
-        {/* PG count */}
-        <FormGroup label={t('PG count')} fieldId="rados-pg-count">
-          <FormSelect
-            id="rados-pg-count"
-            value={String(config.pgCount)}
-            onChange={(_ev, val) =>
-              setConfig((prev) => ({ ...prev, pgCount: Number(val) }))
-            }
-          >
-            {PG_COUNT_OPTIONS.map((v) => (
-              <FormSelectOption key={v} value={String(v)} label={String(v)} />
-            ))}
-          </FormSelect>
         </FormGroup>
 
         {/* Object size */}
@@ -240,6 +230,8 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
             id="rados-test-seq"
             label={t('Sequential Read')}
             isChecked={config.tests.includes('seq')}
+            isDisabled={!config.tests.includes('write')}
+            description={t('Reads the objects the write test leaves, so it needs Write.')}
             onChange={(_ev, checked) => toggleTest('seq', checked)}
             className="sb-workload-check"
           />
@@ -247,6 +239,8 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
             id="rados-test-rand"
             label={t('Random Read')}
             isChecked={config.tests.includes('rand')}
+            isDisabled={!config.tests.includes('write')}
+            description={t('Reads the objects the write test leaves, so it needs Write.')}
             onChange={(_ev, checked) => toggleTest('rand', checked)}
             className="sb-workload-check"
           />
@@ -300,6 +294,17 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
             <pre style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: '20rem', overflow: 'auto' }}>
               {error}
             </pre>
+          </Alert>
+        )}
+
+        {cancelError && (
+          <Alert
+            variant="danger"
+            isInline
+            title={t('Could not cancel the benchmark')}
+            actionClose={<AlertActionCloseButton onClose={() => setCancelError(null)} />}
+          >
+            {cancelError}
           </Alert>
         )}
 

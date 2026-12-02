@@ -1,0 +1,31 @@
+# Only the console (and kubelet probes) may reach the benchmark runner; no other
+# pod can call it directly and bypass the console proxy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: benchmark-runner-console-only
+  namespace: oct-storage-bench
+  labels:
+    app.kubernetes.io/part-of: oct-storage-bench
+spec:
+  podSelector:
+    matchLabels:
+      app: benchmark-runner
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-console
+      ports:
+        - protocol: TCP
+          port: 8443
+    # Plain health port for kubelet probes (host network on OpenShift).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              policy-group.network.openshift.io/host-network: ""
+      ports:
+        - protocol: TCP
+          port: 8080

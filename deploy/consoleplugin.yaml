@@ -13,6 +13,7 @@ spec:
       basePath: /
   proxy:
     - alias: benchmark-runner
+      authorization: UserToken
       endpoint:
         type: Service
         service:

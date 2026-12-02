@@ -13,6 +13,7 @@ import {
   ModalHeader,
   ModalVariant,
   Alert,
+  AlertActionCloseButton,
   Checkbox,
   Flex,
   FlexItem,
@@ -34,6 +35,7 @@ import {
   FIO_WORKLOADS,
 } from '../utils/benchmark-types';
 import { deleteResult } from '../utils/benchmark-api';
+import { errorText } from '../utils/http';
 import BenchmarkResults, { downloadRunOutput } from './BenchmarkResults';
 import BenchmarkComparison from './BenchmarkComparison';
 
@@ -74,6 +76,7 @@ const BenchmarkHistory: FC<BenchmarkHistoryProps> = ({ runs, onDelete }) => {
   const { t } = useTranslation('plugin__oct-storage-bench');
   const [selectedRun, setSelectedRun] = useState<BenchmarkRun | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [showComparison, setShowComparison] = useState(false);
 
@@ -125,11 +128,13 @@ const BenchmarkHistory: FC<BenchmarkHistoryProps> = ({ runs, onDelete }) => {
 
   const handleDelete = useCallback(
     async (id: string) => {
+      setDeleteError(null);
       try {
         await deleteResult(id);
         onDelete(id);
-      } catch {
-        onDelete(id);
+      } catch (err) {
+        // The result is still saved (for example, no permission): keep its row.
+        setDeleteError(errorText(err));
       }
       setDeleteId(null);
     },
@@ -195,6 +200,17 @@ const BenchmarkHistory: FC<BenchmarkHistoryProps> = ({ runs, onDelete }) => {
           )}
         </FlexItem>
       </Flex>
+
+      {deleteError && (
+        <Alert
+          variant="danger"
+          isInline
+          title={t('Could not delete the result')}
+          actionClose={<AlertActionCloseButton onClose={() => setDeleteError(null)} />}
+        >
+          {deleteError}
+        </Alert>
+      )}
 
       {hasMixedTypes && selectedIds.size >= 2 && (
         <Alert variant="warning" isInline title={t('Can only compare results of the same benchmark type')} className="sb-compare-mixed-warning" />

@@ -18,8 +18,7 @@ spec:
     spec:
       containers:
         - name: plugin
-          image: quay.io/openshift-community-tools/oct-storage-bench:0.1.1-ocp4.22
-          imagePullPolicy: Always
+          image: quay.io/openshift-community-tools/oct-storage-bench:0.2.0-ocp4.22
           ports:
             - containerPort: 9443
               protocol: TCP
@@ -57,6 +56,9 @@ metadata:
   labels:
     app: benchmark-runner
     app.kubernetes.io/part-of: oct-storage-bench
+  annotations:
+    # Env vars an admin may tune that a storefront update keeps.
+    communitytools.io/preserve-env: "AUTH_MODE"
 spec:
   replicas: 1
   selector:
@@ -70,13 +72,32 @@ spec:
       serviceAccountName: benchmark-runner
       containers:
         - name: benchmark-runner
-          image: quay.io/openshift-community-tools/oct-storage-bench-runner:0.1.1-ocp4.22
-          imagePullPolicy: Always
+          image: quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.0-ocp4.22
+          env:
+            # Every API call is checked with the caller's own permissions
+            # (backend-security-kit). A cluster admin can override this in the
+            # cluster policy (backends.oct-storage-bench.authMode).
+            - name: AUTH_MODE
+              value: enforce
           ports:
             - containerPort: 8443
               protocol: TCP
             - containerPort: 8080
               protocol: TCP
+          # Plain-HTTP health port (backend-security-kit); the NetworkPolicy lets
+          # the kubelet reach it.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 10
           volumeMounts:
             - name: runner-serving-cert
               readOnly: true

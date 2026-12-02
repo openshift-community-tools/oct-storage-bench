@@ -6,6 +6,7 @@ metadata:
   labels:
     app.kubernetes.io/part-of: oct-storage-bench
 ---
+# The only cluster-scoped access: list StorageClasses for the FIO selector.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -13,38 +14,9 @@ metadata:
   labels:
     app.kubernetes.io/part-of: oct-storage-bench
 rules:
-  # Create and manage benchmark Jobs
-  - apiGroups: ["batch"]
-    resources: ["jobs"]
-    verbs: ["get", "list", "watch", "create", "delete"]
-  # Read pods and pod logs for job monitoring
-  - apiGroups: [""]
-    resources: ["pods", "pods/log"]
-    verbs: ["get", "list", "watch"]
-  # Create/delete PVCs for FIO benchmarks
-  - apiGroups: [""]
-    resources: ["persistentvolumeclaims"]
-    verbs: ["get", "list", "create", "delete"]
-  # List StorageClasses for selector
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses"]
-    verbs: ["get", "list"]
-  # Read Ceph secrets from openshift-storage (rook-ceph-mon)
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get", "list"]
-  # Manage ConfigMaps for results storage and ceph config
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["get", "list", "create", "update", "patch", "delete"]
-  # Manage CephBlockPools for test pools and ODF detection
-  - apiGroups: ["ceph.rook.io"]
-    resources: ["cephblockpools", "cephclusters"]
-    verbs: ["get", "list", "create", "delete"]
-  # Read OCS StorageCluster for ODF detection
-  - apiGroups: ["ocs.openshift.io"]
-    resources: ["storageclusters"]
-    verbs: ["get", "list"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -61,8 +33,50 @@ subjects:
     name: benchmark-runner
     namespace: oct-storage-bench
 ---
+# FIO bench Jobs, their test PVCs and the saved results run in the runner's own
+# namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: oct-storage-bench
+  namespace: oct-storage-bench
+  labels:
+    app.kubernetes.io/part-of: oct-storage-bench
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["create", "delete"]
+  # Saved results (ConfigMap sb-bench-results).
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: oct-storage-bench
+  namespace: oct-storage-bench
+  labels:
+    app.kubernetes.io/part-of: oct-storage-bench
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: oct-storage-bench
+subjects:
+  - kind: ServiceAccount
+    name: benchmark-runner
+    namespace: oct-storage-bench
+---
 # RADOS bench Jobs run in openshift-storage so pods inherit Multus networking.
-# Scoped Role grants only the verbs the sidecar needs in that namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -73,13 +87,46 @@ metadata:
 rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["create", "get", "list", "delete", "watch"]
+    verbs: ["get", "create", "delete"]
+  # Bench pod logs, and the Multus network of the Ceph tools or OSD pods.
   - apiGroups: [""]
-    resources: ["pods", "pods/log"]
-    verbs: ["get", "list", "watch"]
+    resources: ["pods"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  # Ceph connection details and the admin keyring, by name only.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["rook-ceph-mon", "rook-ceph-admin-keyring", "rook-ceph-client.admin", "rook-ceph-config"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["create", "get", "delete"]
+    resourceNames: ["rook-ceph-mon-endpoints"]
+    verbs: ["get"]
+  # The per-run Secret ceph-bench-config (ceph.conf and keyring for the bench pod).
+  # create can't be limited by name; delete is. There is no get: the runner never
+  # reads Secrets it creates.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["ceph-bench-config"]
+    verbs: ["delete"]
+  # Startup cleanup of the ConfigMap that versions up to 0.1.2 left behind.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["ceph-bench-config"]
+    verbs: ["delete"]
+  # The temporary test pool.
+  - apiGroups: ["ceph.rook.io"]
+    resources: ["cephblockpools"]
+    verbs: ["get", "create", "delete"]
+  # ODF detection.
+  - apiGroups: ["ocs.openshift.io"]
+    resources: ["storageclusters"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

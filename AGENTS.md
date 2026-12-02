@@ -9,8 +9,8 @@ This repository is the **Storage Bench** ConsolePlugin: a storage benchmarking t
 | | Value |
 | --- | --- |
 | Plugin ID / ConsolePlugin / `package.json` `consolePlugin.name` | **`oct-storage-bench`** |
-| Image (plugin) | `quay.io/openshift-community-tools/oct-storage-bench:0.1.1-ocp4.22` (`<semver>-ocp<major.minor>`) |
-| Image (sidecar) | `quay.io/openshift-community-tools/oct-storage-bench-runner:0.1.1-ocp4.22` |
+| Image (plugin) | `quay.io/openshift-community-tools/oct-storage-bench:0.2.0-ocp4.22` (`<semver>-ocp<major.minor>`) |
+| Image (sidecar) | `quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.0-ocp4.22` |
 | i18n | `plugin__oct-storage-bench` |
 | Proxy | `/api/proxy/plugin/oct-storage-bench/benchmark-runner` |
 | CSS prefix | `sb-` |
@@ -21,7 +21,7 @@ This repository is the **Storage Bench** ConsolePlugin: a storage benchmarking t
 
 Display name is **Storage Bench**.
 
-**Current version:** `0.1.1` (package.json / consolePlugin.version).
+**Current version:** `0.2.0` (package.json / consolePlugin.version).
 
 ## Architecture
 
@@ -45,19 +45,22 @@ Display name is **Storage Bench**.
 - **Multus detection:** `cephMultusAnnotation()` checks `rook-ceph-tools` pods first (simple `k8s.v1.cni.cncf.io/networks` string annotation), then falls back to OSD pods (JSON array with public + cluster networks). Only the public network is selected (contains `"public"` in the NAD name). The annotation is applied to the bench pod template so it can reach OSDs on the Multus subnet.
 - **Ceph v20 toolbox image:** `quay.io/ceph/ceph:v20` (env `RADOS_TOOLBOX_IMAGE`).
 - **Pool lifecycle:** create → wait for PG distribution (up to 5 min) → bench → cleanup.
-  - Creates a `CephBlockPool` CR (`bench-test` by default, configurable name and PG count via `pgCount` param).
+  - Creates a `CephBlockPool` CR (`bench-test` by default, configurable name; 3 replicas, failure domain host). Ceph's PG autoscaler sets the PG count, as for any other ODF pool. Older UIs send `pgCount`; it is ignored (it never reached the pool).
   - Labels the pool `oct-storage-bench/managed: true`; `cleanupTestPool` refuses to delete pools without that label.
   - Optional "Keep pool" checkbox skips cleanup.
 - **Keyring auth:** reads `rook-ceph-admin-keyring` secret (field `keyring`, pre-formatted) first; falls back to `rook-ceph-client.admin` secret (field `key`, wraps it in `[client.admin]` block). FSID from `rook-ceph-mon` secret. Monitor endpoints from `rook-ceph-mon-endpoints` ConfigMap with `[v2:]` wrapper stripping for `rook-ceph-config` compatibility.
-- Writes Ceph config to a temporary ConfigMap `ceph-bench-config` in the Ceph namespace (recreated each run for credential rotation). Mounted as `/etc/ceph` in the bench pod.
-- Runs `rados bench <pool> <duration> <mode>` with internal 30s duration per phase. Modes: `write`, `seq` (sequential read), `rand` (random read). Always runs `rados cleanup` after.
+- Writes `ceph.conf` and the keyring to the **Secret** `ceph-bench-config` in the Ceph namespace (recreated each run for credential rotation), mounted as `/etc/ceph` in the bench pod. The run deletes it when it ends (success, failure, timeout or cancel; the delete carries the Secret's UID so a late run never removes the next run's copy). At startup the runner deletes a leftover `ceph-bench-config` Secret, and the `ceph-bench-config` ConfigMap that versions up to 0.1.2 left behind.
+- Runs `rados bench <pool> <duration> <mode>` with internal 30s duration per phase. Modes: `write`, `seq` (sequential read), `rand` (random read). `seq` and `rand` read the objects `write --no-cleanup` leaves in the same run, so the request must include `write` (400 otherwise; the UI disables them without it); the runner dedupes the tests and runs them as write, seq, rand. Always runs `rados cleanup` after.
 - Parses throughput (MB/s), IOPS, avg/stddev/min/max latency via regex.
+- **Failures:** a failed test doesn't stop the later tests or `rados cleanup` (every `=== RADOS <MODE> ===` marker and its output is still printed), but the script exits non-zero, so the Job fails. The parser fails the run when a test's section is missing, has no `Bandwidth (MB/sec)` summary, or shows no I/O; the error names the test and the last lines rados printed. The Job, test pool (unless "Keep pool") and Ceph config Secret are still removed. A failed run is not saved to History.
 
 ### FIO Bench
 
 - **Runs Jobs in the `oct-storage-bench` namespace** (env `NAMESPACE`).
 - **Creates a temporary PVC** (`fio-bench-<id>`) from the selected StorageClass; PVC is deleted after the benchmark completes or is cancelled.
-- **Workload profiles:** `rand-read` (4k randread), `rand-write` (4k randwrite), `rand-mixed` (4k randrw 70/30), `seq-read` (128k read), `seq-write` (128k write), `seq-mixed` (128k rw 50/50). Uses `libaio` engine, `direct=1`, `2G` file size.
+- **Workload profiles:** `rand-read` (4k randread), `rand-write` (4k randwrite), `rand-mixed` (4k randrw 70/30), `seq-read` (128k read), `seq-write` (128k write), `seq-mixed` (128k rw 50/50). Uses `libaio` engine, `direct=1`.
+- **Test file size** (`fioFileBytes` in `jobs.go`): each fio job's file is an equal share of 80% of the PVC (room for filesystem overhead), rounded down to whole MiB and capped at 2 GiB per job (the old fixed size). `--unlink=1` deletes each workload's files when it ends, so every workload gets the whole PVC. A request whose share would be under 16 MiB (for example 1Gi with 64 jobs) gets a 400, and so does a custom block size larger than the per-job file. Every PVC size, job count and block size the UI offers fits.
+- **Failures:** the script runs every workload, but exits with fio's non-zero status so the Job fails. The parser fails the run when a workload's JSON has a non-zero `error`, no completed I/O (`total_ios`), or is missing; the error names the workload, fio's errno and the `fio: ...` lines it printed. A failed run is not saved to History.
 - **Live ETA progress:** `--eta=always --eta-newline=5` forces ETA output without a TTY and prints each update on its own line (newline instead of `\r`) so Kubernetes pod logs capture them properly.
 - **JSON results via FIO_RESULT markers:** FIO writes JSON to `/tmp/fio-<wl>.json` (via `--output-format=json --output=FILE`). After each workload, an `=== FIO_RESULT <workload> ===` marker is echoed, followed by `cat` of the JSON file. The parser locates these markers, extracts the JSON block, and parses throughput (KB/s → MB/s), IOPS, and latency percentiles (p50/p95/p99 from `clat_ns.percentile`). Mixed workloads weight latency by IOPS share.
 - Does **not** use `--status-interval` (corrupts JSON output file with intermediate dumps).
@@ -68,31 +71,54 @@ Display name is **Storage Bench**.
 
 On page load, the frontend calls `GET /api/v1/odf-status`. The sidecar checks for the `rook-ceph-mon` secret in `openshift-storage` or a `StorageCluster` CR. If ODF is not found, the RADOS tile is disabled with a message ("ODF not detected").
 
+## Benchmark Job commands
+
+Both Jobs run a **fixed shell script** (`radosScript`, `fioScript` in `benchmark-runner/jobs.go`). Request values are passed as separate arguments (`$1`, `$2`, ...) and never become part of the script text, and the handlers validate every field first (`validate.go`): sizes like `4M`/`64k`, Kubernetes names for the pool and StorageClass, known test and workload ids, and numeric ranges. Invalid input gets a 400 with a message naming the field. Do not build shell strings from request values.
+
+A benchmark Job that doesn't finish within its run time plus a generous allowance (30 min, plus 10 min per test) fails with a timeout message and is cleaned up, so a pod stuck Pending can't hold the one-benchmark-at-a-time lock forever.
+
 ## Cancel support
 
-Both benchmark types support cancellation via `DELETE /api/v1/bench/{id}`. The sidecar cancels the context, deletes the K8s Job (with `Background` propagation), and cleans up resources (PVC for FIO, test pool for RADOS unless "Keep pool" was checked).
+Both benchmark types support cancellation via `DELETE /api/v1/bench/{id}`. The handler marks the run cancelled and cancels its context; nothing else. The run's goroutine owns all cleanup: however it ends (success, failure, timeout or cancel, even during pool creation) it deletes its K8s Job (with `Background` propagation), the PVC for FIO, the test pool for RADOS unless "Keep pool" was checked, and the Ceph config Secret. A run's end state is final: a poll that was already under way can't turn "cancelled" into "failed" or "completed" (`benchmarkJob.finished`), and a run cancelled while pending never starts. Only one benchmark runs at a time: a run holds the lock (`benchmarkJob.active`) from `startBenchmark`, which checks and registers under one lock, until its goroutine has finished cleaning up, so a new run can't start while the previous one's pool is still being deleted.
 
 ## Live output
 
 While a benchmark runs, the frontend shows a collapsible "Live Output" terminal panel that polls `GET /api/v1/bench/logs/{id}` every 4 seconds. The sidecar reads the last 100 lines of the benchmark pod's stdout. `\r` characters are normalized to `\n` so FIO ETA progress renders correctly. FIO_RESULT JSON blocks are filtered out of live display via `filterLiveLogLines()`.
 
+## Access control
+
+- **Who may do what:** the runner uses [backend-security-kit](https://github.com/openshift-community-tools/oct-storefront/tree/main/backend-security-kit) and ships `AUTH_MODE=enforce`. The ConsolePlugin proxy forwards the user's token (`authorization: UserToken`), and every route is checked with the caller's own permissions (permission table `apiRoutes()` in `handlers.go`). The rule is "what you would need to do the same with `oc`":
+
+  | Route | Caller needs |
+  | --- | --- |
+  | `GET` status, StorageClasses, active, logs, results | `list storageclasses` (any user who can pick storage in the console) |
+  | `POST /api/v1/bench/fio` | `create persistentvolumeclaims` and `create jobs` in `oct-storage-bench` |
+  | `POST /api/v1/bench/rados` | `create cephblockpools` and `create jobs` in `openshift-storage` |
+  | `DELETE /api/v1/bench/{id}` | `delete jobs` in the namespace the run's Job is in |
+  | `DELETE /api/v1/results/{id}` | `update` ConfigMap `sb-bench-results` in `oct-storage-bench` |
+
+  A cluster admin can override the mode in the cluster policy (`backends.oct-storage-bench.authMode`).
+- **Network:** the NetworkPolicy `benchmark-runner-console-only` lets only the console reach the API port (8443) and kubelet probes reach the health port (8080). The runner Deployment's liveness probe is `GET /healthz` and its readiness probe `GET /readyz`, both on 8080.
+
 ## RBAC
 
-The sidecar uses a `benchmark-runner` ServiceAccount with:
+The sidecar's `benchmark-runner` ServiceAccount has only what the code uses (`deploy/rbac.yaml`; the test `TestEveryAPICallIsAllowedByRBAC` checks every API call the runner makes against it):
 
-- **ClusterRole** `oct-storage-bench`:
-  - `batch/jobs`: get, list, watch, create, delete
-  - `pods`, `pods/log`: get, list, watch
-  - `persistentvolumeclaims`: get, list, create, delete
-  - `storage.k8s.io/storageclasses`: get, list
-  - `secrets`: get, list (reads Ceph credentials from `openshift-storage`)
-  - `configmaps`: get, list, create, update, patch, delete (results storage + ceph config)
-  - `ceph.rook.io/cephblockpools`, `cephclusters`: get, list, create, delete
-  - `ocs.openshift.io/storageclusters`: get, list
-- **Role** `oct-storage-bench-rados` (namespace-scoped to `openshift-storage`):
-  - `batch/jobs`: create, get, list, delete, watch
-  - `pods`, `pods/log`: get, list, watch
-  - `configmaps`: create, get, delete
+- **ClusterRole** `oct-storage-bench`: `storageclasses` list.
+- **Role** `oct-storage-bench` in `oct-storage-bench` (FIO and results):
+  - `batch/jobs`: get, create, delete
+  - `pods`: list; `pods/log`: get
+  - `persistentvolumeclaims`: create, delete
+  - `configmaps`: get, create, update (results)
+- **Role** `oct-storage-bench-rados` in `openshift-storage` (RADOS and ODF detection):
+  - `batch/jobs`: get, create, delete
+  - `pods`: list; `pods/log`: get
+  - `secrets` get, by name only: `rook-ceph-mon`, `rook-ceph-admin-keyring`, `rook-ceph-client.admin`, `rook-ceph-config`
+  - `configmaps` get, by name: `rook-ceph-mon-endpoints`
+  - `secrets` create, and delete by name `ceph-bench-config` (no get)
+  - `configmaps` delete by name `ceph-bench-config` (startup cleanup of the old ConfigMap)
+  - `ceph.rook.io/cephblockpools`: get, create, delete
+  - `ocs.openshift.io/storageclusters`: list
 
 ## Results storage (History)
 
@@ -118,12 +144,12 @@ The sidecar uses a `benchmark-runner` ServiceAccount with:
 | `DELETE` | `/api/v1/bench/{id}` | Cancel running benchmark |
 | `GET` | `/api/v1/results` | Get historical results from ConfigMap |
 | `DELETE` | `/api/v1/results/{id}` | Delete a single historical result |
-| `GET` | `/healthz` | Health check (HTTP 8080 and HTTPS 8443) |
+| `GET` | `/healthz` | Health check (HTTP 8080 and HTTPS 8443, no auth); `/readyz` on 8080 |
 
 ## OpenShift and extension versions
 
 - Git: `main` tracks the newest supported minor (currently **4.22**). Optional `ocp-4.22`, `ocp-4.21`.
-- Images: `oct-storage-bench:0.1.1-ocp4.22` and `:0.1.1-ocp4.21`; runner `oct-storage-bench-runner` with same pair.
+- Images: `oct-storage-bench:0.2.0-ocp4.22` and `:0.2.0-ocp4.21`; runner `oct-storage-bench-runner` with same pair.
 - **Always publish both** OpenShift minor tags (same digest if bits match).
 - PatternFly 6 on 4.22; do not mix PF majors on one branch.
 
@@ -145,9 +171,16 @@ The deploy bundle (`catalog/deploy/oct-storage-bench.yaml` in the storefront) re
 
 | Image | Current version | Quay repo |
 | --- | --- | --- |
-| `oct-storage-bench-runner` | **0.1.2** | `quay.io/openshift-community-tools/oct-storage-bench-runner` |
+| `oct-storage-bench-runner` | **0.2.0** | `quay.io/openshift-community-tools/oct-storage-bench-runner` |
 
 The runner version should match the plugin version. After rebuilding either image, update the deploy YAML in the storefront, rebuild the storefront image, and run `scripts/validate-catalog.sh`. See `oct-release-checklist.mdc`.
+
+**Ship a new runner image with the new `deploy/` manifests, in the same release.** The manifests after 0.1.2 (narrow RBAC, `authorization: UserToken` proxy, NetworkPolicy, probes) and the runner code that matches them only work together:
+
+- the 0.1.2 runner breaks under the new RBAC: it writes the Ceph keyring to a ConfigMap, which the new Role doesn't allow, and it has no permission checks of its own;
+- a newer runner breaks under the old manifests: without `UserToken` every API call is refused.
+
+So 0.2.0 ships a new runner tag (published tags are never overwritten), and `deploy/deployment.yaml` and the storefront bundle (`catalog/deploy/oct-storage-bench.yaml`) point at it together with the new manifests. Keep the runner and the manifests in step in every later release.
 
 ## Do-not-break list
 
@@ -155,7 +188,7 @@ The runner version should match the plugin version. After rebuilding either imag
 - Plugin ID `oct-storage-bench`
 - Sidecar proxy alias `benchmark-runner`
 - Results ConfigMap name `sb-bench-results`
-- Ceph config ConfigMap name `ceph-bench-config`
+- Ceph config Secret name `ceph-bench-config` (the RBAC limits delete to this name)
 - Sidecar port 8443 (HTTPS) / 8080 (health)
 - FIO_RESULT marker format `=== FIO_RESULT <workload> ===`
 
@@ -167,7 +200,7 @@ Storefront `catalog/community.yaml`: `metadata.name: oct-storage-bench`, `consol
 
 ```bash
 yarn install
-yarn verify   # ts-check, check-i18n, check-repo, build (same as CI)
+yarn verify   # ts-check, check-i18n, check-repo, unit tests (src/utils/http.test.ts), build (same as CI)
 ```
 
 `yarn check-i18n --fix` adds missing translation keys. Contributor workflow and the maintainer-only release steps: [CONTRIBUTING.md](CONTRIBUTING.md).

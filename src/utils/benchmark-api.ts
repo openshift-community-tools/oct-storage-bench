@@ -10,16 +10,14 @@ import {
   OdfStatusResponse,
   BenchmarkLogsResponse,
 } from './benchmark-types';
+import { readResponse } from './http';
 
 const PROXY_BASE = '/api/proxy/plugin/oct-storage-bench/benchmark-runner';
 
+// consoleFetch may itself reject a failed response (with the API's message);
+// readResponse covers the rest and empty bodies such as 204.
 async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await consoleFetch(url, init);
-  if (!resp.ok) {
-    const text = await resp.text().catch(() => resp.statusText);
-    throw new Error(`${resp.status}: ${text}`);
-  }
-  return resp.json() as Promise<T>;
+  return readResponse<T>(await consoleFetch(url, init));
 }
 
 /* ------------------------------------------------------------------ */

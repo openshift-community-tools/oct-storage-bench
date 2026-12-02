@@ -24,6 +24,7 @@ import {
   RadosBenchResult,
   FioBenchResult,
   MetricComparison,
+  radosStddevText,
 } from '../utils/benchmark-types';
 
 interface BenchmarkResultsProps {
@@ -146,7 +147,7 @@ const RadosResults: FC<{
               <DescriptionListGroup>
                 <DescriptionListTerm>{t('Stddev Latency')}</DescriptionListTerm>
                 <DescriptionListDescription>
-                  {r.stddevLatencyMs.toFixed(3)} ms
+                  {radosStddevText(r)}
                 </DescriptionListDescription>
               </DescriptionListGroup>
               <DescriptionListGroup>
@@ -284,7 +285,7 @@ function buildDownloadContent(run: BenchmarkRun): string {
   if (run.result) {
     if (run.result.type === 'rados') {
       const r = run.result as RadosBenchResult;
-      lines.push(`Pool: ${r.config.poolName}  |  PGs: ${r.config.pgCount}  |  Object size: ${r.config.objectSize}  |  Threads: ${r.config.threads}`);
+      lines.push(`Pool: ${r.config.poolName}  |  Object size: ${r.config.objectSize}  |  Threads: ${r.config.threads}`);
       lines.push('');
       for (const t of r.results) {
         const mode = t.mode === 'write' ? 'Write' : t.mode === 'seq' ? 'Sequential Read' : 'Random Read';
@@ -292,7 +293,7 @@ function buildDownloadContent(run: BenchmarkRun): string {
         lines.push(`  Throughput:   ${t.throughputMBs.toFixed(2)} MB/s`);
         lines.push(`  IOPS:         ${t.iops.toFixed(0)}`);
         lines.push(`  Avg Latency:  ${t.avgLatencyMs.toFixed(3)} ms`);
-        lines.push(`  Stddev:       ${t.stddevLatencyMs.toFixed(3)} ms`);
+        lines.push(`  Stddev:       ${radosStddevText(t)}`);
         lines.push(`  Min/Max:      ${t.minLatencyMs.toFixed(3)} / ${t.maxLatencyMs.toFixed(3)} ms`);
         lines.push('');
       }
