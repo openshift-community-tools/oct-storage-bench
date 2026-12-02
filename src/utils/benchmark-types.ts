@@ -32,7 +32,6 @@ export interface OdfStatusResponse {
 
 export interface RadosBenchConfig {
   poolName: string;
-  pgCount: number;
   objectSize: string;
   threads: number;
   tests: RadosTestMode[];
@@ -40,9 +39,32 @@ export interface RadosBenchConfig {
   description?: string;
 }
 
+/** The order rados runs its tests in: seq and rand read the objects write leaves. */
+export const RADOS_TEST_ORDER: RadosTestMode[] = ['write', 'seq', 'rand'];
+
+/**
+ * The tests after ticking or unticking one. The read tests need write (ticking one
+ * ticks write, unticking write unticks them), and the order is always write, seq,
+ * rand.
+ */
+export function toggleRadosTest(
+  tests: RadosTestMode[],
+  mode: RadosTestMode,
+  checked: boolean,
+): RadosTestMode[] {
+  const next = new Set(tests);
+  if (checked) {
+    next.add(mode);
+    next.add('write');
+  } else {
+    next.delete(mode);
+  }
+  if (!next.has('write')) return [];
+  return RADOS_TEST_ORDER.filter((m) => next.has(m));
+}
+
 export const RADOS_DEFAULTS: RadosBenchConfig = {
   poolName: 'bench-test',
-  pgCount: 64,
   objectSize: '4M',
   threads: 16,
   tests: ['write', 'seq', 'rand'],
@@ -54,9 +76,21 @@ export interface RadosTestResult {
   throughputMBs: number;
   iops: number;
   avgLatencyMs: number;
-  stddevLatencyMs: number;
+  /** Absent when rados doesn't print it (seq and rand don't). */
+  stddevLatencyMs?: number;
   minLatencyMs: number;
   maxLatencyMs: number;
+}
+
+/**
+ * The stddev latency of a RADOS test for display, or "n/a" when rados didn't print
+ * one. Results saved before this was fixed store 0 for seq and rand, so 0 is also
+ * "n/a" for those modes.
+ */
+export function radosStddevText(r: RadosTestResult): string {
+  const v = r.stddevLatencyMs;
+  if (v === undefined || v === null || (r.mode !== 'write' && v === 0)) return 'n/a';
+  return `${v.toFixed(3)} ms`;
 }
 
 export interface RadosBenchResult {
@@ -244,7 +278,6 @@ export interface BenchmarkLogsResponse {
 /*  Dropdown option arrays                                            */
 /* ------------------------------------------------------------------ */
 
-export const PG_COUNT_OPTIONS = [32, 64, 128, 256];
 export const RADOS_OBJECT_SIZE_OPTIONS = ['4K', '64K', '256K', '1M', '4M', '16M'];
 export const RADOS_THREAD_OPTIONS = [1, 4, 8, 16, 32, 64];
 

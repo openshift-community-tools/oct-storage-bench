@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
+	"syscall"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -14,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 )
 
 const defaultFioDuration = 30
@@ -82,33 +83,15 @@ var workloadConfigs = map[string]fioArgs{
 }
 
 func handleStartFioBench(w http.ResponseWriter, r *http.Request) {
-	if running, bt, _ := isAnyBenchmarkRunning(); running {
-		writeError(w, http.StatusConflict,
-			fmt.Sprintf("A %s benchmark is already running. Wait for it to complete before starting another.", bt))
-		return
-	}
-
 	var req FioBenchRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
-	if len(req.Workloads) == 0 {
-		writeError(w, http.StatusBadRequest, "no workloads specified")
+	if err := validateFioRequest(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
-	}
-	if req.IODepth <= 0 {
-		req.IODepth = 32
-	}
-	if req.NumJobs <= 0 {
-		req.NumJobs = 4
-	}
-	if req.Duration <= 0 {
-		req.Duration = defaultFioDuration
-	}
-	if req.PvcSize == "" {
-		req.PvcSize = "10Gi"
 	}
 
 	namespace := envOrDefault("NAMESPACE", "oct-storage-bench")
@@ -129,9 +112,12 @@ func handleStartFioBench(w http.ResponseWriter, r *http.Request) {
 		pvcName:       pvcName,
 	}
 
-	benchmarks.Lock()
-	benchmarks.m[id] = job
-	benchmarks.Unlock()
+	if bt, ok := startBenchmark(job); !ok {
+		cancel()
+		writeError(w, http.StatusConflict,
+			fmt.Sprintf("A %s benchmark is already running. Wait for it to complete before starting another.", bt))
+		return
+	}
 
 	go runFioBench(job, req)
 
@@ -142,24 +128,38 @@ func handleStartFioBench(w http.ResponseWriter, r *http.Request) {
 }
 
 func runFioBench(job *benchmarkJob, req FioBenchRequest) {
-	job.mu.Lock()
-	job.Status = "running"
-	job.mu.Unlock()
+	defer job.release()
+	if !job.begin() {
+		return
+	}
 	job.setProgress("Creating FIO benchmark PVC...")
 
 	ctx := job.ctx
-	config, err := rest.InClusterConfig()
+	clientset, _, err := kubeClients()
 	if err != nil {
-		job.fail(fmt.Sprintf("in-cluster config: %v", err))
-		return
-	}
-	clientset, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		job.fail(fmt.Sprintf("kubernetes client: %v", err))
+		job.fail(err.Error())
 		return
 	}
 
 	namespace := job.jobNamespace
+
+	// The run removes its Job and PVC however it ends, also when cancelled, and
+	// keeps the one-benchmark lock until then.
+	cleanedUp := false
+	cleanupRun := func() {
+		if !cleanedUp {
+			cleanedUp = true
+			cleanup(clientset, namespace, job.ID, job.pvcName)
+		}
+	}
+	defer cleanupRun()
+
+	// Validated in the handler; checked again so a bad value can never panic here.
+	pvcSize, err := resource.ParseQuantity(req.PvcSize)
+	if err != nil {
+		job.fail(fmt.Sprintf("invalid PVC size: %v", err))
+		return
+	}
 
 	pvcSpec := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -174,7 +174,7 @@ func runFioBench(job *benchmarkJob, req FioBenchRequest) {
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 			Resources: corev1.VolumeResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceStorage: resource.MustParse(req.PvcSize),
+					corev1.ResourceStorage: pvcSize,
 				},
 			},
 		},
@@ -198,74 +198,6 @@ func runFioBench(job *benchmarkJob, req FioBenchRequest) {
 
 	totalWorkloads := len(req.Workloads)
 	duration := req.Duration
-	var commands []string
-	for i, wl := range req.Workloads {
-		var cfg fioArgs
-		wlDuration := duration
-
-		if wl == "custom" && req.CustomWorkload != nil {
-			cw := req.CustomWorkload
-			cfg.bs = cw.BS
-			switch {
-			case cw.Pattern == "random" && cw.Operation == "read":
-				cfg.rw = "randread"
-			case cw.Pattern == "random" && cw.Operation == "write":
-				cfg.rw = "randwrite"
-			case cw.Pattern == "random" && cw.Operation == "mixed":
-				cfg.rw = "randrw"
-				cfg.rwmixread = cw.RWMixRead
-			case cw.Pattern == "sequential" && cw.Operation == "read":
-				cfg.rw = "read"
-			case cw.Pattern == "sequential" && cw.Operation == "write":
-				cfg.rw = "write"
-			case cw.Pattern == "sequential" && cw.Operation == "mixed":
-				cfg.rw = "rw"
-				cfg.rwmixread = cw.RWMixRead
-			default:
-				cfg.rw = "randread"
-			}
-			if cw.Duration > 0 {
-				wlDuration = cw.Duration
-			}
-			if workloadLabels[wl] == "" {
-				workloadLabels[wl] = fmt.Sprintf("Custom (%s %s %s)", cw.BS, cw.Pattern, cw.Operation)
-			}
-		} else {
-			var ok bool
-			cfg, ok = workloadConfigs[wl]
-			if !ok {
-				continue
-			}
-		}
-		// Use custom duration if set, otherwise global
-		effectiveDuration := duration
-		if wl == "custom" && wlDuration > 0 {
-			effectiveDuration = wlDuration
-		}
-		// JSON result goes to a file (--output) so stdout stays clean for
-		// live ETA progress.  --eta=always forces ETA output without a TTY;
-		// --eta-newline=5 prints each ETA update on its own line (newline
-		// instead of \r) so Kubernetes pod logs capture them.
-		// Do NOT use --status-interval here: with --output-format=json and
-		// --output=FILE, status-interval writes intermediate JSON dumps into
-		// the result file, corrupting it and causing all-zero parsed results.
-		// After FIO finishes, echo a marker and cat the clean JSON file for
-		// the result parser.
-		fioCmd := fmt.Sprintf(
-			"echo '=== FIO %s (%d/%d) ===' && fio --name=%s --ioengine=libaio --iodepth=%d --rw=%s --bs=%s --direct=1 --size=2G --numjobs=%d --runtime=%d --time_based --group_reporting --output-format=json --output=/tmp/fio-%s.json --eta=always --eta-newline=5 --directory=/data",
-			wl, i+1, totalWorkloads, wl, req.IODepth, cfg.rw, cfg.bs, req.NumJobs, effectiveDuration, wl,
-		)
-		if cfg.rwmixread > 0 {
-			fioCmd += fmt.Sprintf(" --rwmixread=%d", cfg.rwmixread)
-		}
-		// Use ; (not &&) before the marker so it's always emitted even if
-		// FIO exits non-zero.  cat errors are suppressed so the shell still
-		// exits with FIO's code.
-		fioCmd += fmt.Sprintf(" 2>&1; echo '=== FIO_RESULT %s ==='; cat /tmp/fio-%s.json 2>/dev/null", wl, wl)
-		commands = append(commands, fioCmd)
-	}
-
-	fullCmd := strings.Join(commands, " ; ")
 
 	backoff := int32(0)
 	jobObj := &batchv1.Job{
@@ -286,7 +218,7 @@ func runFioBench(job *benchmarkJob, req FioBenchRequest) {
 						{
 							Name:    "fio-bench",
 							Image:   fioImage,
-							Command: []string{"/bin/sh", "-c", fullCmd},
+							Command: fioCommand(req),
 							VolumeMounts: []corev1.VolumeMount{
 								{
 									Name:      "data",
@@ -313,16 +245,22 @@ func runFioBench(job *benchmarkJob, req FioBenchRequest) {
 	_, err = clientset.BatchV1().Jobs(namespace).Create(ctx, jobObj, metav1.CreateOptions{})
 	if err != nil {
 		job.fail(fmt.Sprintf("create job: %v", err))
-		cleanupPVC(clientset, namespace, job.pvcName)
 		return
 	}
 
 	// Poll job completion
+	timeout := benchTimeout(fioRunSeconds(req), totalWorkloads)
+	deadline := time.Now().Add(timeout)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(5 * time.Second):
+		case <-time.After(pollInterval):
+		}
+
+		if time.Now().After(deadline) {
+			job.fail(collectJobErrorDetails(clientset, namespace, job.ID, timeoutMessage(timeout, namespace, job.ID)))
+			return
 		}
 
 		elapsed := int(time.Since(job.StartedAt).Seconds())
@@ -336,35 +274,47 @@ func runFioBench(job *benchmarkJob, req FioBenchRequest) {
 		k8sJob, err := clientset.BatchV1().Jobs(namespace).Get(ctx, job.ID, metav1.GetOptions{})
 		if err != nil {
 			job.fail(fmt.Sprintf("get job: %v", err))
-			cleanup(clientset, namespace, job.ID, job.pvcName)
 			return
 		}
 
-		if k8sJob.Status.Succeeded > 0 {
+		if _, failed := jobFailure(k8sJob); k8sJob.Status.Succeeded > 0 || failed {
 			job.setProgress("Collecting FIO results...")
-			logs := collectJobLogs(clientset, namespace, job.ID)
-			results := parseFioOutput(logs, req.Workloads)
+			logs, logErr := collectJobLogs(clientset, namespace, job.ID)
+			var results []FioTestResult
+			var fioErr error
+			if logErr != nil {
+				fioErr = fmt.Errorf("could not read the Job's output: %v", logErr)
+			} else {
+				results, fioErr = parseFioOutput(logs, req.Workloads, req.CustomWorkload)
+			}
+			errMsg := jobOutcomeError(clientset, namespace, job.ID, k8sJob, fioErr,
+				logErr == nil && strings.Contains(logs, fioResultMarker))
+			cleanupRun()
+			if errMsg != "" {
+				job.fail(errMsg)
+				return
+			}
 			job.complete(map[string]interface{}{
 				"type":    "fio",
 				"config":  req,
 				"results": results,
 			}, logs)
-			cleanup(clientset, namespace, job.ID, job.pvcName)
 			return
-		}
-
-		for _, cond := range k8sJob.Status.Conditions {
-			if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
-				errMsg := collectJobErrorDetails(clientset, namespace, job.ID, cond.Message)
-				job.fail(fmt.Sprintf("job failed: %s", errMsg))
-				cleanup(clientset, namespace, job.ID, job.pvcName)
-				return
-			}
 		}
 	}
 }
 
-func cleanup(clientset *kubernetes.Clientset, namespace, jobName, pvcName string) {
+// jobFailure returns the message of a Job's Failed condition, if it has one.
+func jobFailure(j *batchv1.Job) (string, bool) {
+	for _, cond := range j.Status.Conditions {
+		if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
+			return cond.Message, true
+		}
+	}
+	return "", false
+}
+
+func cleanup(clientset kubernetes.Interface, namespace, jobName, pvcName string) {
 	ctx := context.Background()
 	propagation := metav1.DeletePropagationBackground
 	_ = clientset.BatchV1().Jobs(namespace).Delete(ctx, jobName, metav1.DeleteOptions{
@@ -373,64 +323,112 @@ func cleanup(clientset *kubernetes.Clientset, namespace, jobName, pvcName string
 	cleanupPVC(clientset, namespace, pvcName)
 }
 
-func cleanupPVC(clientset *kubernetes.Clientset, namespace, pvcName string) {
+func cleanupPVC(clientset kubernetes.Interface, namespace, pvcName string) {
 	ctx := context.Background()
 	_ = clientset.CoreV1().PersistentVolumeClaims(namespace).Delete(ctx, pvcName, metav1.DeleteOptions{})
 }
 
+// jobOutcomeError is the error for a benchmark Job that has finished, or "" when it
+// succeeded and its output parsed. toolErr is the result parser's error, or the
+// error reading the Job's output; reported says whether the tool printed a result
+// section (so it ran and reported its own error). When the Job failed, its details
+// (condition, pod log tail, container state) are added, so a pod that died part way
+// keeps its reason.
+func jobOutcomeError(clientset kubernetes.Interface, namespace, jobName string, k8sJob *batchv1.Job, toolErr error, reported bool) string {
+	failMsg, failed := jobFailure(k8sJob)
+	jobErr := func() string {
+		return "job failed: " + collectJobErrorDetails(clientset, namespace, jobName, failMsg)
+	}
+	switch {
+	case toolErr == nil && !failed:
+		return ""
+	case toolErr == nil || (failed && !reported):
+		// The pod failed before the tool could report anything.
+		return jobErr()
+	case failed:
+		return toolErr.Error() + "\n" + jobErr()
+	default:
+		return toolErr.Error()
+	}
+}
+
+// fioResultMarker precedes each workload's JSON result in the Job's output.
+const fioResultMarker = "=== FIO_RESULT "
+
 // parseFioOutput parses FIO JSON output sections into structured results.
 // It looks for "=== FIO_RESULT <workload> ===" markers that precede the
 // JSON file contents (cat'd from /tmp/fio-<wl>.json).
-func parseFioOutput(output string, workloads []string) []FioTestResult {
+//
+// The error is non-nil when any workload failed: fio reported an error, completed
+// no I/O, or wrote no result. It names each failed workload, with fio's error and
+// the "fio: ..." lines it printed, so the run fails instead of showing numbers.
+func parseFioOutput(output string, workloads []string, custom *FioCustomWorkload) ([]FioTestResult, error) {
 	var results []FioTestResult
+	var failures []string
 
 	log.Printf("parseFioOutput: total output %d bytes, workloads=%v", len(output), workloads)
 
 	for _, wl := range workloads {
-		label := workloadLabels[wl]
-		if label == "" {
-			label = wl
-		}
 		result := FioTestResult{
 			WorkloadID: wl,
-			Label:      label,
+			Label:      fioLabel(wl, custom),
 		}
 
-		marker := "=== FIO_RESULT " + wl + " ==="
-		idx := strings.Index(output, marker)
-		if idx >= 0 {
+		marker := fioResultMarker + wl + " ==="
+		var err error
+		if idx := strings.Index(output, marker); idx < 0 {
+			err = errors.New("fio wrote no result")
+		} else {
 			jsonSection := output[idx+len(marker):]
 			// Trim up to the next section marker (if any)
 			if nextMarker := strings.Index(jsonSection, "=== FIO "); nextMarker >= 0 {
 				jsonSection = jsonSection[:nextMarker]
 			}
-			log.Printf("parseFioOutput: found marker for %s at offset %d, json section %d bytes, first 200: %q",
-				wl, idx, len(jsonSection), truncStr(strings.TrimSpace(jsonSection), 200))
-			parseFioJSON(jsonSection, &result)
-		} else {
-			log.Printf("parseFioOutput: marker %q NOT found in output; trying fallback", marker)
-			// Fallback: try old-style section splitting for backwards compat
-			sections := strings.Split(output, "=== FIO ")
-			for _, sec := range sections {
-				if strings.HasPrefix(sec, wl+" ") || strings.Contains(sec, wl) {
-					log.Printf("parseFioOutput: fallback section for %s (%d bytes): %q", wl, len(sec), truncStr(sec, 200))
-					parseFioJSON(sec, &result)
-					break
-				}
+			err = parseFioJSON(jsonSection, &result)
+		}
+		if err != nil {
+			msg := fmt.Sprintf("%s: %v", result.Label, err)
+			for _, l := range fioMessages(output, wl) {
+				msg += "\n  " + l
 			}
+			failures = append(failures, msg)
 		}
 		results = append(results, result)
 	}
-	log.Printf("parseFioOutput: parsed %d results from %d bytes", len(results), len(output))
-	return results
+	log.Printf("parseFioOutput: parsed %d results from %d bytes, %d failed", len(results), len(output), len(failures))
+	if len(failures) > 0 {
+		return results, errors.New("fio failed:\n" + strings.Join(failures, "\n"))
+	}
+	return results, nil
 }
 
-// parseFioJSON extracts metrics from a FIO JSON output block.
-func parseFioJSON(section string, result *FioTestResult) {
+// fioMessages returns the first few "fio: ..." lines (fio's error messages) that a
+// workload printed before its result marker.
+func fioMessages(output, wl string) []string {
+	start := strings.Index(output, "=== FIO "+wl+" (")
+	if start < 0 {
+		return nil
+	}
+	section := output[start:]
+	if end := strings.Index(section, fioResultMarker+wl+" ==="); end >= 0 {
+		section = section[:end]
+	}
+	var msgs []string
+	for _, l := range strings.Split(section, "\n") {
+		if strings.HasPrefix(l, "fio: ") && len(msgs) < 3 {
+			msgs = append(msgs, truncStr(l, 300))
+		}
+	}
+	return msgs
+}
+
+// parseFioJSON extracts metrics from a FIO JSON output block. It returns an error
+// when the block holds no usable result: no JSON, a non-zero fio error, or no
+// completed I/O.
+func parseFioJSON(section string, result *FioTestResult) error {
 	start := strings.Index(section, "{")
 	if start < 0 {
-		log.Printf("parseFioJSON: no '{' found in section (%d bytes)", len(section))
-		return
+		return errors.New("fio wrote no result")
 	}
 
 	depth := 0
@@ -447,46 +445,47 @@ func parseFioJSON(section string, result *FioTestResult) {
 		}
 	}
 	if end < 0 {
-		return
+		return errors.New("fio's result is incomplete")
 	}
 
 	jsonStr := section[start:end]
+	type fioDir struct {
+		BW       float64 `json:"bw"`
+		IOPS     float64 `json:"iops"`
+		TotalIOs int64   `json:"total_ios"`
+		LatNs    struct {
+			Mean float64 `json:"mean"`
+		} `json:"lat_ns"`
+		ClatNs struct {
+			Percentile map[string]float64 `json:"percentile"`
+		} `json:"clat_ns"`
+	}
 	var fioOut struct {
 		Jobs []struct {
-			Read struct {
-				BW     float64 `json:"bw"`
-				IOPS   float64 `json:"iops"`
-				LatNs  struct {
-					Mean float64 `json:"mean"`
-				} `json:"lat_ns"`
-				ClatNs struct {
-					Percentile map[string]float64 `json:"percentile"`
-				} `json:"clat_ns"`
-			} `json:"read"`
-			Write struct {
-				BW     float64 `json:"bw"`
-				IOPS   float64 `json:"iops"`
-				LatNs  struct {
-					Mean float64 `json:"mean"`
-				} `json:"lat_ns"`
-				ClatNs struct {
-					Percentile map[string]float64 `json:"percentile"`
-				} `json:"clat_ns"`
-			} `json:"write"`
+			Error int    `json:"error"`
+			Read  fioDir `json:"read"`
+			Write fioDir `json:"write"`
 		} `json:"jobs"`
 	}
 
 	if err := json.Unmarshal([]byte(jsonStr), &fioOut); err != nil {
 		log.Printf("parseFioJSON: unmarshal error: %v (json length: %d, first 200 chars: %q)", err, len(jsonStr), truncStr(jsonStr, 200))
-		return
+		return fmt.Errorf("fio's result is not valid JSON: %v", err)
 	}
 
 	if len(fioOut.Jobs) == 0 {
-		log.Printf("parseFioJSON: no jobs in parsed output (json length: %d)", len(jsonStr))
-		return
+		return errors.New("fio's result has no jobs")
+	}
+	for _, j := range fioOut.Jobs {
+		if j.Error != 0 {
+			return fmt.Errorf("fio error %d (%s)", j.Error, syscall.Errno(j.Error))
+		}
 	}
 
 	j := fioOut.Jobs[0]
+	if j.Read.TotalIOs+j.Write.TotalIOs == 0 {
+		return errors.New("fio completed no I/O")
+	}
 	totalBW := j.Read.BW + j.Write.BW
 	totalIOPS := j.Read.IOPS + j.Write.IOPS
 
@@ -518,6 +517,7 @@ func parseFioJSON(section string, result *FioTestResult) {
 	}
 
 	log.Printf("parseFioJSON: bw=%.0f KB/s, iops=%.0f, avgLat=%.1f μs", totalBW, totalIOPS, result.AvgLatencyUs)
+	return nil
 }
 
 func truncStr(s string, maxLen int) string {

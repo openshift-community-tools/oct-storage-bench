@@ -9,12 +9,12 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/dynamic"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 )
 
 // StorageClassResponse is the JSON response for a StorageClass.
@@ -39,19 +39,11 @@ var storageClusterGVR = schema.GroupVersionResource{
 // handleOdfStatus checks whether ODF/Ceph is available on the cluster.
 func handleOdfStatus(w http.ResponseWriter, _ *http.Request) {
 	ctx := context.Background()
-	config, err := rest.InClusterConfig()
+	clientset, dynClient, err := kubeClients()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"available": false,
 			"message":   "Cannot connect to cluster API.",
-		})
-		return
-	}
-	clientset, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"available": false,
-			"message":   "Cannot create Kubernetes client.",
 		})
 		return
 	}
@@ -69,16 +61,13 @@ func handleOdfStatus(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	// Fallback: check for StorageCluster CR
-	dynClient, dynErr := dynamic.NewForConfig(config)
-	if dynErr == nil {
-		list, listErr := dynClient.Resource(storageClusterGVR).Namespace(cephNS).List(ctx, metav1.ListOptions{Limit: 1})
-		if listErr == nil && len(list.Items) > 0 {
-			writeJSON(w, http.StatusOK, map[string]interface{}{
-				"available": true,
-				"message":   "",
-			})
-			return
-		}
+	list, listErr := dynClient.Resource(storageClusterGVR).Namespace(cephNS).List(ctx, metav1.ListOptions{Limit: 1})
+	if listErr == nil && len(list.Items) > 0 {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"available": true,
+			"message":   "",
+		})
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -87,22 +76,16 @@ func handleOdfStatus(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// createTestPool creates a CephBlockPool CR for benchmarking.
-func createTestPool(poolName string, pgCount int) error {
+// createTestPool creates a CephBlockPool CR for benchmarking. Ceph's PG autoscaler
+// sets its PG count, as for any other ODF pool.
+func createTestPool(poolName string) error {
 	ctx := context.Background()
-	config, err := rest.InClusterConfig()
+	_, dynClient, err := kubeClients()
 	if err != nil {
-		return fmt.Errorf("in-cluster config: %v", err)
-	}
-	dynClient, err := dynamic.NewForConfig(config)
-	if err != nil {
-		return fmt.Errorf("dynamic client: %v", err)
+		return err
 	}
 
 	storageNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
-	if pgCount <= 0 {
-		pgCount = 64
-	}
 
 	poolObj := &unstructured.Unstructured{
 		Object: map[string]interface{}{
@@ -119,7 +102,7 @@ func createTestPool(poolName string, pgCount int) error {
 			"spec": map[string]interface{}{
 				"failureDomain": "host",
 				"replicated": map[string]interface{}{
-					"size": 3,
+					"size": int64(3),
 				},
 			},
 		},
@@ -136,11 +119,7 @@ func createTestPool(poolName string, pgCount int) error {
 
 // waitForPoolReady polls the CephBlockPool until its phase is Ready or timeout.
 func waitForPoolReady(ctx context.Context, poolName string, job *benchmarkJob) error {
-	config, err := rest.InClusterConfig()
-	if err != nil {
-		return err
-	}
-	dynClient, err := dynamic.NewForConfig(config)
+	_, dynClient, err := kubeClients()
 	if err != nil {
 		return err
 	}
@@ -151,7 +130,7 @@ func waitForPoolReady(ctx context.Context, poolName string, job *benchmarkJob) e
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("cancelled")
-		case <-time.After(5 * time.Second):
+		case <-time.After(pollInterval):
 		}
 
 		pool, err := dynClient.Resource(cephBlockPoolGVR).Namespace(storageNS).Get(ctx, poolName, metav1.GetOptions{})
@@ -181,14 +160,9 @@ func waitForPoolReady(ctx context.Context, poolName string, job *benchmarkJob) e
 // cleanupTestPool deletes a CephBlockPool CR created by the benchmark.
 func cleanupTestPool(poolName string) {
 	ctx := context.Background()
-	config, err := rest.InClusterConfig()
+	_, dynClient, err := kubeClients()
 	if err != nil {
-		log.Printf("cleanupTestPool: config error: %v", err)
-		return
-	}
-	dynClient, err := dynamic.NewForConfig(config)
-	if err != nil {
-		log.Printf("cleanupTestPool: client error: %v", err)
+		log.Printf("cleanupTestPool: %v", err)
 		return
 	}
 
@@ -214,23 +188,28 @@ func cleanupTestPool(poolName string) {
 	log.Printf("cleanupTestPool: deleted pool %s/%s", storageNS, poolName)
 }
 
-// ensureCephConfig reads the Ceph connection info from openshift-storage
-// and creates a ConfigMap with ceph.conf and keyring in the same namespace.
-// Recreates every run so credential rotation or first-run fixes take effect.
-func ensureCephConfig(ctx context.Context, clientset *kubernetes.Clientset, cephNS string) error {
-	configMapName := "ceph-bench-config"
+// cephConfigName is the Secret with ceph.conf and the admin keyring that the RADOS
+// bench pod mounts as /etc/ceph. It exists only while a RADOS run is in progress.
+// Versions up to 0.1.2 wrote it as a ConfigMap and never deleted it. The fixed name
+// lets the runner's RBAC limit delete to this one object.
+const cephConfigName = "ceph-bench-config"
 
-	// Delete stale ConfigMap so we always write fresh credentials.
-	_ = clientset.CoreV1().ConfigMaps(cephNS).Delete(ctx, configMapName, metav1.DeleteOptions{})
+// ensureCephConfig reads the Ceph connection info from openshift-storage
+// and creates the cephConfigName Secret with ceph.conf and keyring in the same
+// namespace. Recreates every run so credential rotation takes effect; the caller
+// deletes it when the run ends (deleteCephConfig with the returned UID).
+func ensureCephConfig(ctx context.Context, clientset kubernetes.Interface, cephNS string) (types.UID, error) {
+	// Delete a stale copy so we always write fresh credentials.
+	_ = clientset.CoreV1().Secrets(cephNS).Delete(ctx, cephConfigName, metav1.DeleteOptions{})
 
 	// FSID lives in the rook-ceph-mon secret.
 	monSecret, err := clientset.CoreV1().Secrets(cephNS).Get(ctx, "rook-ceph-mon", metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("cannot read rook-ceph-mon secret from %s: %v", cephNS, err)
+		return "", fmt.Errorf("cannot read rook-ceph-mon secret from %s: %v", cephNS, err)
 	}
 	fsid := string(monSecret.Data["fsid"])
 	if fsid == "" {
-		return fmt.Errorf("rook-ceph-mon secret missing fsid field")
+		return "", fmt.Errorf("rook-ceph-mon secret missing fsid field")
 	}
 
 	// Admin keyring: try rook-ceph-admin-keyring (field "keyring", pre-formatted)
@@ -247,11 +226,11 @@ func ensureCephConfig(ctx context.Context, clientset *kubernetes.Clientset, ceph
 	if keyring == "" {
 		adminSecret, err := clientset.CoreV1().Secrets(cephNS).Get(ctx, "rook-ceph-client.admin", metav1.GetOptions{})
 		if err != nil {
-			return fmt.Errorf("cannot find admin keyring in %s: tried rook-ceph-admin-keyring and rook-ceph-client.admin: %v", cephNS, err)
+			return "", fmt.Errorf("cannot find admin keyring in %s: tried rook-ceph-admin-keyring and rook-ceph-client.admin: %v", cephNS, err)
 		}
 		adminKey := strings.TrimSpace(string(adminSecret.Data["key"]))
 		if adminKey == "" {
-			return fmt.Errorf("rook-ceph-client.admin secret missing key field")
+			return "", fmt.Errorf("rook-ceph-client.admin secret missing key field")
 		}
 		keyring = fmt.Sprintf("[client.admin]\n\tkey = %s\n", adminKey)
 	}
@@ -280,30 +259,62 @@ func ensureCephConfig(ctx context.Context, clientset *kubernetes.Clientset, ceph
 
 	cephConf := fmt.Sprintf("[global]\nmon_host = %s\n\n[client.admin]\nkeyring = /etc/ceph/ceph.client.admin.keyring\n", monHost)
 
-	cm := &corev1.ConfigMap{
+	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      configMapName,
+			Name:      cephConfigName,
 			Namespace: cephNS,
 			Labels: map[string]string{
 				"app.kubernetes.io/part-of": "oct-storage-bench",
 			},
 		},
-		Data: map[string]string{
-			"ceph.conf":                 cephConf,
-			"ceph.client.admin.keyring": keyring,
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			"ceph.conf":                 []byte(cephConf),
+			"ceph.client.admin.keyring": []byte(keyring),
 		},
 	}
 
-	_, err = clientset.CoreV1().ConfigMaps(cephNS).Create(ctx, cm, metav1.CreateOptions{})
+	created, err := clientset.CoreV1().Secrets(cephNS).Create(ctx, secret, metav1.CreateOptions{})
 	if err != nil {
-		return fmt.Errorf("cannot create ceph-bench-config ConfigMap: %v", err)
+		return "", fmt.Errorf("cannot create %s Secret: %v", cephConfigName, err)
 	}
-	log.Printf("created ceph-bench-config ConfigMap in %s", cephNS)
-	return nil
+	log.Printf("created %s Secret in %s", cephConfigName, cephNS)
+	return created.UID, nil
+}
+
+// deleteCephConfig removes the run's Ceph config Secret. It uses its own context so
+// it also runs after the benchmark was cancelled, and deletes only the copy with the
+// given UID, so a run that ends late never removes the next run's Secret.
+func deleteCephConfig(clientset kubernetes.Interface, cephNS string, uid types.UID) {
+	opts := metav1.DeleteOptions{}
+	if uid != "" {
+		opts.Preconditions = &metav1.Preconditions{UID: &uid}
+	}
+	err := clientset.CoreV1().Secrets(cephNS).Delete(context.Background(), cephConfigName, opts)
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		log.Printf("could not delete %s Secret in %s: %v", cephConfigName, cephNS, err)
+	}
+}
+
+// deleteLeftoverCephConfig runs at startup, before the API is served. It removes a
+// ceph-bench-config ConfigMap left by older versions (it holds the Ceph admin
+// keyring) and a Secret left by a run that was interrupted by a restart. Only that
+// exact name is touched.
+func deleteLeftoverCephConfig(ctx context.Context, clientset kubernetes.Interface, cephNS string) {
+	if err := clientset.CoreV1().ConfigMaps(cephNS).Delete(ctx, cephConfigName, metav1.DeleteOptions{}); err == nil {
+		log.Printf("deleted leftover %s ConfigMap in %s", cephConfigName, cephNS)
+	} else if !apierrors.IsNotFound(err) {
+		log.Printf("could not delete leftover %s ConfigMap in %s: %v", cephConfigName, cephNS, err)
+	}
+	if err := clientset.CoreV1().Secrets(cephNS).Delete(ctx, cephConfigName, metav1.DeleteOptions{}); err == nil {
+		log.Printf("deleted leftover %s Secret in %s", cephConfigName, cephNS)
+	} else if !apierrors.IsNotFound(err) {
+		log.Printf("could not delete leftover %s Secret in %s: %v", cephConfigName, cephNS, err)
+	}
 }
 
 // getMonEndpoints reads monitor addresses from the rook-ceph-mon-endpoints ConfigMap.
-func getMonEndpoints(ctx context.Context, clientset *kubernetes.Clientset, cephNS string) string {
+func getMonEndpoints(ctx context.Context, clientset kubernetes.Interface, cephNS string) string {
 	cm, err := clientset.CoreV1().ConfigMaps(cephNS).Get(ctx, "rook-ceph-mon-endpoints", metav1.GetOptions{})
 	if err == nil {
 		if data, ok := cm.Data["data"]; ok && data != "" {
@@ -335,12 +346,7 @@ func parseMonEndpoints(data string) string {
 // handleListStorageClasses returns available StorageClasses from the cluster.
 func handleListStorageClasses(w http.ResponseWriter, _ *http.Request) {
 	ctx := context.Background()
-	config, err := rest.InClusterConfig()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "in-cluster config error")
-		return
-	}
-	clientset, err := kubernetes.NewForConfig(config)
+	clientset, _, err := kubeClients()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "kubernetes client error")
 		return

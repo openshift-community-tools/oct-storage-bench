@@ -13,7 +13,7 @@ Requirements: Node.js 20 and Corepack (it provides the Yarn version pinned in
 ```bash
 corepack enable
 yarn install
-yarn verify    # type check, translation keys, repository rules, production build
+yarn verify    # type check, translation keys, repository rules, unit tests, production build
 ```
 
 For `benchmark-runner/`:
@@ -46,7 +46,7 @@ oc set image deploy/oct-storage-bench -n oct-storage-bench plugin=quay.io/<you>/
 **Otherwise** deploy the YAML in this repo with your image:
 
 ```bash
-for f in namespace rbac service deployment consoleplugin; do
+for f in namespace rbac service deployment networkpolicy consoleplugin; do
   sed 's|quay.io/openshift-community-tools/oct-storage-bench:[^ ]*|quay.io/<you>/oct-storage-bench:dev|' deploy/$f.yaml | oc apply -f -
 done
 ```

@@ -4,35 +4,68 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"strings"
+
+	"github.com/openshift-community-tools/oct-storefront/backend-security-kit/auth"
 )
 
-// registerHandlers wires all API routes.
-func registerHandlers(mux *http.ServeMux) {
-	// ODF detection
-	mux.HandleFunc("GET /api/v1/odf-status", handleOdfStatus)
+// apiRoutes is the permission table: what the caller must be allowed to do for each
+// route (checked with the caller's own token by backend-security-kit), and the
+// handler that runs after the check. The rule is "what you would need to do the same
+// with oc":
+//   - reading status, StorageClasses, logs and saved results needs list on
+//     StorageClasses, which any user who picks storage in the console has;
+//   - a FIO run creates a PVC and a Job in the runner's namespace;
+//   - a RADOS run creates a CephBlockPool and a Job in the Ceph namespace (the Job
+//     mounts the Ceph admin keyring, which creating Jobs there already allows);
+//   - cancelling deletes the run's Job, in the namespace it runs in;
+//   - deleting a saved result updates the results ConfigMap.
+func apiRoutes() []auth.Route {
+	benchNS := envOrDefault("NAMESPACE", "oct-storage-bench")
+	cephNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
+	read := []auth.Check{{Verb: "list", Group: "storage.k8s.io", Resource: "storageclasses"}}
+	jobs := func(verb string, ns auth.Extractor) auth.Check {
+		return auth.Check{Verb: verb, Group: "batch", Resource: "jobs", Namespace: ns}
+	}
+	return []auth.Route{
+		{Pattern: "GET /api/v1/odf-status", Handler: http.HandlerFunc(handleOdfStatus), Checks: read},
+		{Pattern: "GET /api/v1/storageclasses", Handler: http.HandlerFunc(handleListStorageClasses), Checks: read},
+		{Pattern: "GET /api/v1/bench/active", Handler: http.HandlerFunc(handleActiveBenchmark), Checks: read},
+		{Pattern: "GET /api/v1/bench/status/{id}", Handler: http.HandlerFunc(handleBenchmarkStatus), Checks: read},
+		{Pattern: "GET /api/v1/bench/logs/{id}", Handler: http.HandlerFunc(handleBenchmarkLogs), Checks: read},
+		{Pattern: "GET /api/v1/results", Handler: http.HandlerFunc(handleListResults), Checks: read},
 
-	// StorageClasses
-	mux.HandleFunc("GET /api/v1/storageclasses", handleListStorageClasses)
+		{Pattern: "POST /api/v1/bench/fio", Handler: http.HandlerFunc(handleStartFioBench), Checks: []auth.Check{
+			{Verb: "create", Resource: "persistentvolumeclaims", Namespace: auth.Fixed(benchNS)},
+			jobs("create", auth.Fixed(benchNS)),
+		}},
+		{Pattern: "POST /api/v1/bench/rados", Handler: http.HandlerFunc(handleStartRadosBench), Checks: []auth.Check{
+			{Verb: "create", Group: "ceph.rook.io", Resource: "cephblockpools", Namespace: auth.Fixed(cephNS)},
+			jobs("create", auth.Fixed(cephNS)),
+		}},
+		{Pattern: "DELETE /api/v1/bench/{id}", Handler: http.HandlerFunc(handleCancelBenchmark), Checks: []auth.Check{
+			jobs("delete", benchNamespace(benchNS, cephNS)),
+		}},
+		{Pattern: "DELETE /api/v1/results/{id}", Handler: http.HandlerFunc(handleDeleteResult), Checks: []auth.Check{
+			{Verb: "update", Resource: "configmaps", Namespace: auth.Fixed(benchNS), Name: auth.Fixed(resultsConfigMapName)},
+		}},
 
-	// Active benchmark check (mutual exclusion)
-	mux.HandleFunc("GET /api/v1/bench/active", handleActiveBenchmark)
+		{Pattern: "GET /healthz", Public: true, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		})},
+	}
+}
 
-	// Benchmark execution
-	mux.HandleFunc("POST /api/v1/bench/rados", handleStartRadosBench)
-	mux.HandleFunc("POST /api/v1/bench/fio", handleStartFioBench)
-	mux.HandleFunc("GET /api/v1/bench/status/{id}", handleBenchmarkStatus)
-	mux.HandleFunc("GET /api/v1/bench/logs/{id}", handleBenchmarkLogs)
-	mux.HandleFunc("DELETE /api/v1/bench/{id}", handleCancelBenchmark)
-
-	// Results history
-	mux.HandleFunc("GET /api/v1/results", handleListResults)
-	mux.HandleFunc("DELETE /api/v1/results/{id}", handleDeleteResult)
-
-	// Health
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	})
+// benchNamespace is where a benchmark's Job runs, from its id: RADOS runs in the Ceph
+// namespace, FIO in the runner's own.
+func benchNamespace(benchNS, cephNS string) auth.Extractor {
+	return func(r *http.Request) string {
+		if strings.HasPrefix(r.PathValue("id"), "rados-") {
+			return cephNS
+		}
+		return benchNS
+	}
 }
 
 // writeJSON sends a JSON response.
@@ -49,17 +82,18 @@ func writeError(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
-// isAnyBenchmarkRunning checks if any benchmark is currently in progress.
+// isAnyBenchmarkRunning checks if any benchmark is currently active (running, or
+// still cleaning up).
 func isAnyBenchmarkRunning() (bool, string, string) {
 	benchmarks.RLock()
 	defer benchmarks.RUnlock()
 	for _, job := range benchmarks.m {
 		job.mu.Lock()
-		s := job.Status
+		active := job.active
 		bt := job.BenchmarkType
 		id := job.ID
 		job.mu.Unlock()
-		if s == "pending" || s == "running" {
+		if active {
 			return true, bt, id
 		}
 	}

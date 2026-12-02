@@ -12,7 +12,7 @@
 
 ## Checklist
 
-- [ ] `yarn verify` passes (type check, translation keys, repository rules, build)
+- [ ] `yarn verify` passes (type check, translation keys, repository rules, unit tests, build)
 - [ ] UI strings go through `t('...')` and are in `locales/en/` (`yarn check-i18n --fix` adds them)
 - [ ] PatternFly 6 components only, no PatternFly CSS imports
 - [ ] No environment-specific values (hostnames, IPs, VLAN IDs, NIC or bond names, tokens)

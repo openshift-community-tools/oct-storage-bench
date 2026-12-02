@@ -14,7 +14,6 @@
   "ODF not detected": "ODF not detected",
   "Locked": "Locked",
   "Test pool name": "Test pool name",
-  "PG count": "PG count",
   "Object size": "Object size",
   "Threads": "Threads",
   "Tests to run": "Tests to run",
@@ -112,5 +111,8 @@
   "Threads help": "Threads help",
   "Run description (optional)": "Run description (optional)",
   "e.g. before ODF upgrade, with tuning XYZ": "e.g. before ODF upgrade, with tuning XYZ",
-  "finished": "finished"
+  "finished": "finished",
+  "Could not delete the result": "Could not delete the result",
+  "Could not cancel the benchmark": "Could not cancel the benchmark",
+  "Reads the objects the write test leaves, so it needs Write.": "Reads the objects the write test leaves, so it needs Write."
 }
