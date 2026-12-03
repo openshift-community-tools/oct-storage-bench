@@ -13,7 +13,7 @@ import (
 // route (checked with the caller's own token by backend-security-kit), and the
 // handler that runs after the check. The rule is "what you would need to do the same
 // with oc":
-//   - reading status, StorageClasses, logs and saved results needs list on
+//   - reading status, StorageClasses, Ceph free space, logs and saved results needs list on
 //     StorageClasses, which any user who picks storage in the console has;
 //   - a FIO run creates a PVC and a Job in the runner's namespace;
 //   - a RADOS run creates a CephBlockPool and a Job in the Ceph namespace (the Job
@@ -34,6 +34,7 @@ func apiRoutes() []auth.Route {
 		{Pattern: "GET /api/v1/bench/status/{id}", Handler: http.HandlerFunc(handleBenchmarkStatus), Checks: read},
 		{Pattern: "GET /api/v1/bench/logs/{id}", Handler: http.HandlerFunc(handleBenchmarkLogs), Checks: read},
 		{Pattern: "GET /api/v1/results", Handler: http.HandlerFunc(handleListResults), Checks: read},
+		{Pattern: "GET /api/v1/capacity", Handler: http.HandlerFunc(handleCapacity), Checks: read},
 
 		{Pattern: "POST /api/v1/bench/fio", Handler: http.HandlerFunc(handleStartFioBench), Checks: []auth.Check{
 			{Verb: "create", Resource: "persistentvolumeclaims", Namespace: auth.Fixed(benchNS)},

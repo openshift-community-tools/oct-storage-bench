@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -76,9 +78,25 @@ func handleOdfStatus(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// createTestPool creates a CephBlockPool CR for benchmarking. Ceph's PG autoscaler
-// sets its PG count, as for any other ODF pool.
-func createTestPool(poolName string) error {
+// radosPoolPGs is the PG count of the temporary test pool (env RADOS_POOL_PGS). The
+// autoscaler would start a new, empty pool at 1 PG, which puts the whole benchmark on
+// three OSDs: the result shows three OSDs, not the cluster, and the write piles up on
+// them. The autoscaler is turned off for the test pool so it keeps this count while
+// the benchmark runs.
+var radosPoolPGs = func() string {
+	v := envOrDefault("RADOS_POOL_PGS", "32")
+	if n, err := strconv.Atoi(v); err != nil || n < 1 || n > 1024 {
+		log.Printf("RADOS_POOL_PGS must be a number from 1 to 1024; using 32")
+		return "32"
+	}
+	return v
+}()
+
+// createTestPool creates the CephBlockPool CR for benchmarking: 3 replicas, failure
+// domain host, radosPoolPGs PGs, and a quota (max_bytes) of quotaBytes, so the
+// benchmark can't write more than the free-space check allowed even if rados ignored
+// its object limit.
+func createTestPool(poolName string, quotaBytes int64) error {
 	ctx := context.Background()
 	_, dynClient, err := kubeClients()
 	if err != nil {
@@ -104,6 +122,14 @@ func createTestPool(poolName string) error {
 				"replicated": map[string]interface{}{
 					"size": int64(3),
 				},
+				// Rook runs "ceph osd pool set <pool> <name> <value>" for each.
+				"parameters": map[string]interface{}{
+					"pg_autoscale_mode": "off",
+					"pg_num":            radosPoolPGs,
+				},
+				"quotas": map[string]interface{}{
+					"maxSize": resource.NewQuantity(quotaBytes, resource.BinarySI).String(),
+				},
 			},
 		},
 	}
@@ -113,11 +139,39 @@ func createTestPool(poolName string) error {
 		return fmt.Errorf("create pool: %v", err)
 	}
 
-	log.Printf("created test pool %s/%s", storageNS, poolName)
+	log.Printf("created test pool %s/%s (%s PGs, quota %s)", storageNS, poolName, radosPoolPGs, humanBytes(quotaBytes))
 	return nil
 }
 
-// waitForPoolReady polls the CephBlockPool until its phase is Ready or timeout.
+// poolBeingDeleted reports whether the CephBlockPool exists and is being deleted. A
+// run must not reuse such a pool: Rook may be unable to finish the delete (it doesn't
+// delete pools while Ceph is HEALTH_ERR), and the pool goes away under the benchmark
+// when it can.
+func poolBeingDeleted(poolName string) bool {
+	_, dynClient, err := kubeClients()
+	if err != nil {
+		return false
+	}
+	storageNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
+	pool, err := dynClient.Resource(cephBlockPoolGVR).Namespace(storageNS).Get(context.Background(), poolName, metav1.GetOptions{})
+	return err == nil && pool.GetDeletionTimestamp() != nil
+}
+
+// isManagedPool reports whether a CephBlockPool of this name exists with the
+// Storage Bench managed label: a test pool a run may reuse.
+func isManagedPool(ctx context.Context, poolName string) bool {
+	_, dynClient, err := kubeClients()
+	if err != nil {
+		return false
+	}
+	storageNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
+	pool, err := dynClient.Resource(cephBlockPoolGVR).Namespace(storageNS).Get(ctx, poolName, metav1.GetOptions{})
+	return err == nil && pool.GetLabels()["oct-storage-bench/managed"] == "true"
+}
+
+// waitForPoolReady polls the CephBlockPool until its phase is Ready. After 5 minutes
+// it returns an error: the pool may not have its PG count and quota yet (Rook doesn't
+// create pools while Ceph is HEALTH_ERR), so the benchmark must not write to it.
 func waitForPoolReady(ctx context.Context, poolName string, job *benchmarkJob) error {
 	_, dynClient, err := kubeClients()
 	if err != nil {
@@ -135,7 +189,7 @@ func waitForPoolReady(ctx context.Context, poolName string, job *benchmarkJob) e
 
 		pool, err := dynClient.Resource(cephBlockPoolGVR).Namespace(storageNS).Get(ctx, poolName, metav1.GetOptions{})
 		if err != nil {
-			job.setProgress(fmt.Sprintf("Waiting for PG distribution... (%ds)", (i+1)*5))
+			job.setProgress(fmt.Sprintf("Waiting for the test pool... (%ds)", (i+1)*5))
 			continue
 		}
 
@@ -146,46 +200,83 @@ func waitForPoolReady(ctx context.Context, poolName string, job *benchmarkJob) e
 				log.Printf("pool %s is Ready", poolName)
 				return nil
 			}
-			job.setProgress(fmt.Sprintf("Waiting for PG distribution... (pool phase: %s, %ds)", phase, (i+1)*5))
+			job.setProgress(fmt.Sprintf("Waiting for the test pool... (pool phase: %s, %ds)", phase, (i+1)*5))
 		} else {
-			job.setProgress(fmt.Sprintf("Waiting for PG distribution... (%ds)", (i+1)*5))
+			job.setProgress(fmt.Sprintf("Waiting for the test pool... (%ds)", (i+1)*5))
 		}
 	}
 
-	// After 5 minutes, proceed anyway with a warning
-	log.Printf("pool %s did not reach Ready phase after 5 minutes, proceeding anyway", poolName)
-	return nil
+	return fmt.Errorf("the test pool %s did not become Ready within 5 minutes; Rook may not be creating pools (it doesn't while Ceph is HEALTH_ERR). Check the CephBlockPool's status", poolName)
 }
 
-// cleanupTestPool deletes a CephBlockPool CR created by the benchmark.
-func cleanupTestPool(poolName string) {
+// cleanupTestPool deletes a CephBlockPool CR created by the benchmark. deleted is
+// true when the API accepted the delete; err is set when the delete failed (a pool
+// that is gone, or not managed by Storage Bench, is left alone without an error).
+func cleanupTestPool(poolName string) (deleted bool, err error) {
 	ctx := context.Background()
 	_, dynClient, err := kubeClients()
 	if err != nil {
-		log.Printf("cleanupTestPool: %v", err)
-		return
+		return false, err
 	}
 
 	storageNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
 
 	pool, err := dynClient.Resource(cephBlockPoolGVR).Namespace(storageNS).Get(ctx, poolName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
 	if err != nil {
-		log.Printf("cleanupTestPool: pool %s not found: %v", poolName, err)
-		return
+		return false, err
 	}
 
-	labels := pool.GetLabels()
-	if labels == nil || labels["oct-storage-bench/managed"] != "true" {
+	if pool.GetLabels()["oct-storage-bench/managed"] != "true" {
 		log.Printf("cleanupTestPool: refusing to delete pool %s (not managed by us)", poolName)
-		return
+		return false, nil
 	}
 
-	err = dynClient.Resource(cephBlockPoolGVR).Namespace(storageNS).Delete(ctx, poolName, metav1.DeleteOptions{})
-	if err != nil {
-		log.Printf("cleanupTestPool: delete error: %v", err)
-		return
+	if err := dynClient.Resource(cephBlockPoolGVR).Namespace(storageNS).Delete(ctx, poolName, metav1.DeleteOptions{}); err != nil {
+		return false, err
 	}
 	log.Printf("cleanupTestPool: deleted pool %s/%s", storageNS, poolName)
+	return true, nil
+}
+
+// poolDeleteWait is how long the runner waits for Rook to remove a deleted test pool.
+var poolDeleteWait = 2 * time.Minute
+
+// waitPoolGone waits until the deleted test pool is gone. When it is still there
+// after poolDeleteWait it returns a warning for the user: Rook doesn't delete pools
+// while Ceph is HEALTH_ERR (for example when an OSD is full), so a full cluster can't
+// free space by itself, and the pool has to be removed in Ceph.
+func waitPoolGone(poolName string) string {
+	_, dynClient, err := kubeClients()
+	if err != nil {
+		return ""
+	}
+	storageNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
+	deadline := time.Now().Add(poolDeleteWait)
+	for {
+		_, err := dynClient.Resource(cephBlockPoolGVR).Namespace(storageNS).Get(context.Background(), poolName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return ""
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(pollInterval)
+	}
+	health := "unknown"
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if c, err := fetchCephCapacity(ctx, storageNS); err == nil {
+		health = c.Health
+	}
+	msg := fmt.Sprintf("The test pool %s/%s is still being deleted after %s (Ceph health: %s). Rook does not delete pools while Ceph is HEALTH_ERR, "+
+		"for example when an OSD is full. To remove it and free its space, run in the rook-ceph-tools pod: "+
+		"ceph osd pool rm %s %s --yes-i-really-really-mean-it (this needs mon_allow_pool_delete=true). Rook then removes the CephBlockPool.",
+		storageNS, poolName, poolDeleteWait, health, poolName, poolName)
+	log.Printf("%s", msg)
+	return msg
 }
 
 // cephConfigName is the Secret with ceph.conf and the admin keyring that the RADOS

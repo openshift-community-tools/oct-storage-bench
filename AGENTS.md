@@ -9,8 +9,8 @@ This repository is the **Storage Bench** ConsolePlugin: a storage benchmarking t
 | | Value |
 | --- | --- |
 | Plugin ID / ConsolePlugin / `package.json` `consolePlugin.name` | **`oct-storage-bench`** |
-| Image (plugin) | `quay.io/openshift-community-tools/oct-storage-bench:0.2.0-ocp4.22` (`<semver>-ocp<major.minor>`) |
-| Image (sidecar) | `quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.0-ocp4.22` |
+| Image (plugin) | `quay.io/openshift-community-tools/oct-storage-bench:0.2.1-ocp4.22` (`<semver>-ocp<major.minor>`) |
+| Image (sidecar) | `quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.1-ocp4.22` |
 | i18n | `plugin__oct-storage-bench` |
 | Proxy | `/api/proxy/plugin/oct-storage-bench/benchmark-runner` |
 | CSS prefix | `sb-` |
@@ -21,7 +21,9 @@ This repository is the **Storage Bench** ConsolePlugin: a storage benchmarking t
 
 Display name is **Storage Bench**.
 
-**Current version:** `0.2.0` (package.json / consolePlugin.version).
+**Requires ODF, for FIO too.** `deploy/rbac.yaml`, and so the release bundle, includes the Role and RoleBinding `oct-storage-bench-rados` in `openshift-storage` (RADOS). The storefront refuses to install a bundle whose objects need a namespace that neither the bundle creates nor the cluster has, so Storage Bench can't be added on a cluster without ODF, even to run only FIO; a manual `oc apply` fails on those objects. The README lists it under Requirements. **Known follow-up:** move the RADOS RBAC out of the base bundle (for example an optional part applied only when `openshift-storage` exists), so FIO installs without ODF.
+
+**Current version:** `0.2.1` (package.json / consolePlugin.version).
 
 ## Architecture
 
@@ -44,13 +46,19 @@ Display name is **Storage Bench**.
 - **Runs Jobs in the `openshift-storage` namespace** so pods inherit the Ceph/Multus network.
 - **Multus detection:** `cephMultusAnnotation()` checks `rook-ceph-tools` pods first (simple `k8s.v1.cni.cncf.io/networks` string annotation), then falls back to OSD pods (JSON array with public + cluster networks). Only the public network is selected (contains `"public"` in the NAD name). The annotation is applied to the bench pod template so it can reach OSDs on the Multus subnet.
 - **Ceph v20 toolbox image:** `quay.io/ceph/ceph:v20` (env `RADOS_TOOLBOX_IMAGE`).
-- **Pool lifecycle:** create → wait for PG distribution (up to 5 min) → bench → cleanup.
-  - Creates a `CephBlockPool` CR (`bench-test` by default, configurable name; 3 replicas, failure domain host). Ceph's PG autoscaler sets the PG count, as for any other ODF pool. Older UIs send `pgCount`; it is ignored (it never reached the pool).
+- **Free-space check first** (`capacity.go`, see "Free-space check" below): a refused run gets a 409 and creates nothing.
+- **Pool lifecycle:** create → wait for Ready (up to 5 min; the run fails if the pool isn't Ready, since it may not have its PG count and quota yet) → bench → delete the pool.
+  - Pool names must start with `bench-` (400 otherwise), and a name that is already a Ceph pool is refused (409) unless it is a CephBlockPool with the managed label: Rook adopts an existing Ceph pool of the CR's name and would set the test pool's PG count and quota on it.
+  - Creates a `CephBlockPool` CR (`bench-test` by default, configurable name; 3 replicas, failure domain host) with `parameters` `pg_autoscale_mode: off`, `pg_num: 32` (env `RADOS_POOL_PGS`, 1-1024) and `quotas.maxSize` = the run's write limit. The autoscaler starts a new pool at 1 PG, which put a whole benchmark on 3 OSDs and filled one of them (0.2.0). Older UIs send `pgCount`; it is ignored.
   - Labels the pool `oct-storage-bench/managed: true`; `cleanupTestPool` refuses to delete pools without that label.
   - Optional "Keep pool" checkbox skips cleanup.
+  - A pool the run created and doesn't keep is deleted as a whole, so the script skips `rados cleanup` (removing the objects one by one took minutes with the progress stuck at 95%). A kept pool, or one that already existed ("already exists, reusing"), still gets `rados cleanup`. A pool that exists but is being deleted is never reused (the run fails and says so).
+  - Cleanup order: Job, then the `ceph-bench-config` Secret, then the pool, after which the run waits up to 2 minutes (`poolDeleteWait`) for the pool to go. Rook doesn't delete pools while Ceph is HEALTH_ERR (for example an OSD is full), so a full cluster can't free the space itself. Then the run's status gets a `warning` with the command to remove the pool in Ceph (`ceph osd pool rm <pool> <pool> --yes-i-really-really-mean-it`); a delete call that fails gets a warning too. Every path that fails or completes the run cleans up first, so the warning is in the final status. A cancel is final at once; the UI waits for the lock to be released, then reads the status again for the warning.
 - **Keyring auth:** reads `rook-ceph-admin-keyring` secret (field `keyring`, pre-formatted) first; falls back to `rook-ceph-client.admin` secret (field `key`, wraps it in `[client.admin]` block). FSID from `rook-ceph-mon` secret. Monitor endpoints from `rook-ceph-mon-endpoints` ConfigMap with `[v2:]` wrapper stripping for `rook-ceph-config` compatibility.
 - Writes `ceph.conf` and the keyring to the **Secret** `ceph-bench-config` in the Ceph namespace (recreated each run for credential rotation), mounted as `/etc/ceph` in the bench pod. The run deletes it when it ends (success, failure, timeout or cancel; the delete carries the Secret's UID so a late run never removes the next run's copy). At startup the runner deletes a leftover `ceph-bench-config` Secret, and the `ceph-bench-config` ConfigMap that versions up to 0.1.2 left behind.
-- Runs `rados bench <pool> <duration> <mode>` with internal 30s duration per phase. Modes: `write`, `seq` (sequential read), `rand` (random read). `seq` and `rand` read the objects `write --no-cleanup` leaves in the same run, so the request must include `write` (400 otherwise; the UI disables them without it); the runner dedupes the tests and runs them as write, seq, rand. Always runs `rados cleanup` after.
+- Runs `rados bench <pool> <duration> <mode>` with internal 30s duration per phase. Modes: `write`, `seq` (sequential read), `rand` (random read). `seq` and `rand` read the objects `write --no-cleanup` leaves in the same run, so the request must include `write` (400 otherwise; the UI disables them without it); the runner dedupes the tests and runs them as write, seq, rand.
+- The script (arguments: pool threads size duration cleanup max-objects write-bytes tests...) first prints `=== RADOS CHECK ===` and checks Ceph with the CLI. It prints `=== RADOS REFUSED ===` with the reason and exits 3 (the run fails with that reason alone) when Ceph is HEALTH_ERR, any `OSD_`/`POOL_` `NEARFULL`/`BACKFILLFULL`/`FULL` check is active (muted or not, like the runner's check), or any up and in OSD has less room than write-bytes before the nearfull ratio (`ceph osd df -f json`, `ceph osd dump -f json`, jq; stderr goes to separate files and their error is shown). It also refuses when it can't read or check the OSDs' usage, or finds no up and in OSD in it. An OSD holds at most one copy of each object, so it can receive the whole write when placement is uneven; this check is exact and current and works on every Ceph version. The write test has `--max-objects` (90% of the write limit in objects, so it stays under the pool quota) and `-t` at most that many (rados starts one write per thread before it checks the cap; the result's `config.threads` is the count used). Every `rados` command runs under `timeout -k 10` (duration + 120 s; 900 s for cleanup), and `=== RADOS CLEANUP ===` precedes `rados cleanup` when it runs.
+- **Progress** comes from the last marker in the pod log, read each poll: "Starting the benchmark pod...", "Checking Ceph free space...", "Running write (1/3)...", "Cleaning up benchmark objects...", then "Collecting results..." and "Cleaning up test pool...".
 - Parses throughput (MB/s), IOPS, avg/stddev/min/max latency via regex.
 - **Failures:** a failed test doesn't stop the later tests or `rados cleanup` (every `=== RADOS <MODE> ===` marker and its output is still printed), but the script exits non-zero, so the Job fails. The parser fails the run when a test's section is missing, has no `Bandwidth (MB/sec)` summary, or shows no I/O; the error names the test and the last lines rados printed. The Job, test pool (unless "Keep pool") and Ceph config Secret are still removed. A failed run is not saved to History.
 
@@ -65,11 +73,22 @@ Display name is **Storage Bench**.
 - **JSON results via FIO_RESULT markers:** FIO writes JSON to `/tmp/fio-<wl>.json` (via `--output-format=json --output=FILE`). After each workload, an `=== FIO_RESULT <workload> ===` marker is echoed, followed by `cat` of the JSON file. The parser locates these markers, extracts the JSON block, and parses throughput (KB/s → MB/s), IOPS, and latency percentiles (p50/p95/p99 from `clat_ns.percentile`). Mixed workloads weight latency by IOPS share.
 - Does **not** use `--status-interval` (corrupts JSON output file with intermediate dumps).
 - FIO image: `quay.io/cloud-bulldozer/fio:latest` (env `FIO_IMAGE`).
-- Works on any cluster with block storage — does not require ODF.
+- Benchmarks any StorageClass, Ceph or not. Installing Storage Bench still needs ODF (the `openshift-storage` namespace, for the RADOS Role; see the top of this file).
+
+## Free-space check
+
+Before a RADOS run, and a FIO run on a Ceph RBD or CephFS StorageClass, the start handler checks Ceph's free space (`capacity.go`) and refuses with a 409 (nothing created, no lock taken) when the run isn't safe. `GET /api/v1/capacity?type=rados&poolName=` (which also checks the `bench-` name rule) or `?type=fio&storageClass=&pvcSize=` returns the same verdict, so the UI shows the free space and the reason before a run (`CapacityNotice.tsx`; the Run button is disabled while refused).
+
+- **Source:** the Ceph mgr Prometheus metrics of the Ceph cluster's namespace: `CEPH_NAMESPACE` for RADOS, the StorageClass's `clusterID` for FIO, falling back to `CEPH_NAMESPACE` when there is no `rook-ceph-mgr` Service there (DNS "no such host"; the pools must still be listed) (`CEPH_METRICS_URL` overrides the URL for `CEPH_NAMESPACE`; default `http://rook-ceph-mgr.<namespace>.svc:9283/metrics`). No Ceph credentials and no extra RBAC; the runner has no egress NetworkPolicy. Metrics that can't be read refuse the run (RADOS, and FIO on Ceph).
+- **Refused** while Ceph is HEALTH_ERR (Rook neither creates nor deletes pools then) or `ceph_health_detail` has `OSD_NEARFULL`, `OSD_BACKFILLFULL`, `OSD_FULL`, `POOL_NEARFULL`, `POOL_BACKFILLFULL` or `POOL_FULL` active.
+- **Ceph before 20** exports no `ceph_osd_nearfull_ratio`/`ceph_osd_full_ratio`: the check then assumes the default margin between them (0.10, ODF's and upstream's 0.85 − 0.75) and says so in the verdict's `note`. For RADOS the bench pod's per-OSD check (with the real ratios) is authoritative. Misordered ratios give a margin of 0.
+- **Safe space** (stored bytes) = (`ceph_pool_avail_raw` − (`ceph_osd_full_ratio` − `ceph_osd_nearfull_ratio`) × `ceph_cluster_total_bytes`) / replication (from `ceph_pool_metadata` description `replica:N` or `ec:K+M`). `avail_raw` is Ceph's own figure for the raw bytes the pool's rule can take before its fullest OSD reaches the full ratio, so this is what it can take before the fullest OSD reaches nearfull (assuming data spreads by OSD size; counting all OSDs in the total errs on the safe side). RADOS uses the smallest `avail_raw` of any pool (its pool doesn't exist yet) and 3 replicas; FIO uses the StorageClass's pools (`parameters.pool` and an RBD `dataPool`, the smaller safe space of the two; `<fsName>-data0` for CephFS), and is refused when the metrics don't list one of them (rather than using another pool's figure).
+- **Worst-case write:** RADOS writes as fast as it can for 30 s, so threads × object size × duration bounds nothing; its write limit is `min(RADOS_MAX_WRITE (10Gi), safe space)`, enforced by `--max-objects` (with no more threads than objects) and the pool quota, and a limit under 1 GiB is refused. RADOS objects are at least 4K (smaller objects take more raw space per byte than the limit assumes). FIO: the PVC size (fio writes up to 80% of it; RBD keeps written blocks until the PVC is deleted); refused when larger than the safe space.
+- Storage that isn't Ceph isn't checked.
 
 ## ODF detection
 
-On page load, the frontend calls `GET /api/v1/odf-status`. The sidecar checks for the `rook-ceph-mon` secret in `openshift-storage` or a `StorageCluster` CR. If ODF is not found, the RADOS tile is disabled with a message ("ODF not detected").
+On page load, the frontend calls `GET /api/v1/odf-status`. The sidecar checks for the `rook-ceph-mon` secret in `openshift-storage` or a `StorageCluster` CR. If ODF is not found, the RADOS tile is disabled with a message ("ODF not detected"). The install itself needs the `openshift-storage` namespace (see the top of this file), so this mainly catches ODF without a Ceph cluster yet.
 
 ## Benchmark Job commands
 
@@ -91,7 +110,7 @@ While a benchmark runs, the frontend shows a collapsible "Live Output" terminal 
 
   | Route | Caller needs |
   | --- | --- |
-  | `GET` status, StorageClasses, active, logs, results | `list storageclasses` (any user who can pick storage in the console) |
+  | `GET` status, StorageClasses, capacity, active, logs, results | `list storageclasses` (any user who can pick storage in the console) |
   | `POST /api/v1/bench/fio` | `create persistentvolumeclaims` and `create jobs` in `oct-storage-bench` |
   | `POST /api/v1/bench/rados` | `create cephblockpools` and `create jobs` in `openshift-storage` |
   | `DELETE /api/v1/bench/{id}` | `delete jobs` in the namespace the run's Job is in |
@@ -110,7 +129,7 @@ The sidecar's `benchmark-runner` ServiceAccount has only what the code uses (`de
   - `pods`: list; `pods/log`: get
   - `persistentvolumeclaims`: create, delete
   - `configmaps`: get, create, update (results)
-- **Role** `oct-storage-bench-rados` in `openshift-storage` (RADOS and ODF detection):
+- **Role** `oct-storage-bench-rados` in `openshift-storage` (RADOS and ODF detection; this is why the install needs ODF):
   - `batch/jobs`: get, create, delete
   - `pods`: list; `pods/log`: get
   - `secrets` get, by name only: `rook-ceph-mon`, `rook-ceph-admin-keyring`, `rook-ceph-client.admin`, `rook-ceph-config`
@@ -136,6 +155,7 @@ The sidecar's `benchmark-runner` ServiceAccount has only what the code uses (`de
 | --- | --- | --- |
 | `GET` | `/api/v1/odf-status` | Check ODF/Ceph availability |
 | `GET` | `/api/v1/storageclasses` | List StorageClasses |
+| `GET` | `/api/v1/capacity` | Free-space check for a planned run (`type=rados&poolName=`, or `type=fio&storageClass=&pvcSize=`) |
 | `GET` | `/api/v1/bench/active` | Check if a benchmark is running (mutual exclusion) |
 | `POST` | `/api/v1/bench/rados` | Start RADOS benchmark |
 | `POST` | `/api/v1/bench/fio` | Start FIO benchmark |
@@ -149,7 +169,7 @@ The sidecar's `benchmark-runner` ServiceAccount has only what the code uses (`de
 ## OpenShift and extension versions
 
 - Git: `main` tracks the newest supported minor (currently **4.22**). Optional `ocp-4.22`, `ocp-4.21`.
-- Images: `oct-storage-bench:0.2.0-ocp4.22` and `:0.2.0-ocp4.21`; runner `oct-storage-bench-runner` with same pair.
+- Images: `oct-storage-bench:0.2.1-ocp4.22` and `:0.2.1-ocp4.21`; runner `oct-storage-bench-runner` with same pair.
 - **Always publish both** OpenShift minor tags (same digest if bits match).
 - PatternFly 6 on 4.22; do not mix PF majors on one branch.
 
@@ -167,20 +187,49 @@ This plugin **does not** register the Community Tools section or hubs. Open from
 
 ## Companion images
 
-The deploy bundle (`catalog/deploy/oct-storage-bench.yaml` in the storefront) references a sidecar image with its own independent version. When bumping either image, update both the deploy YAML and this section.
+The runner is a second image in `deploy/deployment.yaml`, released with the plugin under the same version. When bumping either image, update `deploy/deployment.yaml` and this section.
 
 | Image | Current version | Quay repo |
 | --- | --- | --- |
-| `oct-storage-bench-runner` | **0.2.0** | `quay.io/openshift-community-tools/oct-storage-bench-runner` |
-
-The runner version should match the plugin version. After rebuilding either image, update the deploy YAML in the storefront, rebuild the storefront image, and run `scripts/validate-catalog.sh`. See `oct-release-checklist.mdc`.
+| `oct-storage-bench-runner` | **0.2.1** | `quay.io/openshift-community-tools/oct-storage-bench-runner` |
 
 **Ship a new runner image with the new `deploy/` manifests, in the same release.** The manifests after 0.1.2 (narrow RBAC, `authorization: UserToken` proxy, NetworkPolicy, probes) and the runner code that matches them only work together:
 
 - the 0.1.2 runner breaks under the new RBAC: it writes the Ceph keyring to a ConfigMap, which the new Role doesn't allow, and it has no permission checks of its own;
 - a newer runner breaks under the old manifests: without `UserToken` every API call is refused.
 
-So 0.2.0 ships a new runner tag (published tags are never overwritten), and `deploy/deployment.yaml` and the storefront bundle (`catalog/deploy/oct-storage-bench.yaml`) point at it together with the new manifests. Keep the runner and the manifests in step in every later release.
+So 0.2.0 shipped a new runner tag (published tags are never overwritten), with `deploy/deployment.yaml` and the storefront's bundle pointing at it together with the new manifests. Keep the runner and the manifests in step in every later release. Since 0.2.1 the release bundle `deploy/bundle.yaml` is rendered from `deploy/` (see "Releasing"), so they ship as one file.
+
+## Releasing
+
+From 0.2.1 on, Storage Bench is a **module-owned release**: this repository publishes its own install bundle, `deploy/bundle.yaml`, at its `v<version>` tag, and the storefront catalog rows point at that commit. **A Storage Bench release no longer needs a storefront release:** no storefront version bump, image or tag, only a catalog pull request with the new rows. The design is in the storefront's AGENTS.md ("Module-owned bundles", "Releasing") and CONTRIBUTING.md ("Releasing a module with its own bundle").
+
+- **The bundle:** `deploy/bundle.yaml` is generated by the storefront's `scripts/render-module-bundle.sh`. It joins `deploy/` in apply order and pins every container image to `tag@sha256` (the lookup is anonymous, so it also proves the images are public). Never edit it by hand: change `deploy/*.yaml` and render again at the next release. Between releases it stays at the last release, while `deploy/` on `main` may move ahead.
+- **The rows** (one per OpenShift minor) keep the plain combined tag in `image` and add `gitRef: v<version>`, `deployURL` (the raw GitHub URL of `deploy/bundle.yaml` at the 40-hex commit the tag names), `deploySHA256` (the file's sha256) and `minStorefront: "1.7.0"`. Storefront 1.7.0 and later install and update from a row's `deployURL`. Both rows of a release share the bundle, so the `-ocp4.21` and `-ocp4.22` tags must be the same build (the render script refuses otherwise).
+- **The storefront's copy is frozen:** its `catalog/deploy/oct-storage-bench.yaml` stays at 0.2.0, which still installs from it. Don't regenerate it.
+- **A published release never changes:** never move a tag and never change a published row; fix a mistake with a new version.
+- `.cursor/rules/oct-release-checklist.mdc` is the generic OCT checklist; for Storage Bench its steps that edit `catalog/deploy/oct-<name>.yaml` or rebuild the storefront don't apply.
+
+**Steps (maintainers):**
+
+1. **Bump** the version (`package.json` in both places, the images in `deploy/deployment.yaml`, README, AGENTS.md) in a pull request and squash-merge it.
+2. **Publish images** from `main`: `oct-storage-bench` and `oct-storage-bench-runner`, each `<version>-ocp4.22` and `<version>-ocp4.21` on one digest, public. Never overwrite a published tag.
+3. **Render** from a checkout of `main` (needs git, Python 3 with PyYAML and `skopeo`; no credentials):
+
+   ```bash
+   <storefront>/scripts/render-module-bundle.sh --tool oct-storage-bench --version <x.y.z> \
+     deploy/namespace.yaml deploy/rbac.yaml deploy/service.yaml deploy/deployment.yaml \
+     deploy/consoleplugin.yaml deploy/networkpolicy.yaml
+   ```
+
+   It writes `deploy/bundle.yaml` and prints its sha256. It refuses images that are missing, not public, `:latest` or already pinned, minors that are different builds, a plugin image of another version and uncommitted manifests. It never builds, pushes, commits or tags.
+4. **Commit** `deploy/bundle.yaml` alone, open a pull request and squash-merge it.
+5. **Tag** `v<x.y.z>` (annotated) on the squash commit and push the tag. Never create a branch with that name.
+6. **Render again** with the same command, with `main` checked out at that commit. When the committed bundle is exactly what it renders, the script prints the two catalog rows, with `deployURL` at that commit and `deploySHA256`.
+7. **Catalog pull request** in the storefront: add the rows at the top of `oct-storage-bench`'s `versions` in `catalog/community.yaml` (keep the older rows). Update `spec.security` only if the bundle needs it, as a superset that still fits the older versions. `yarn security-check --strict --local-bundles` checks it before the tag is public; storefront CI checks the tag, the file's sha256, the pinned digests and each row's plugin image. Merge.
+8. **Seed** the public API from `octools-stats-worker` (`DRY_RUN=1 TOOL=oct-storage-bench node seed.js` first). Clusters on storefront 1.7.0 or later see the release within their one-hour sync, or at once with "Check for updates".
+
+**Limits of the storefront's apply engine** (1.7.0) for anything in `deploy/`: never change an existing binding's `roleRef` (add a binding under a new name) or a Deployment's selector; use only kinds the storefront can apply; keep `AUTH_MODE` in the Deployment's `communitytools.io/preserve-env` annotation. Objects a release drops stay on clusters, listed as "left in place".
 
 ## Do-not-break list
 
@@ -194,7 +243,7 @@ So 0.2.0 ships a new runner tag (published tags are never overwritten), and `dep
 
 ## Catalog tile
 
-Storefront `catalog/community.yaml`: `metadata.name: oct-storage-bench`, `consolePlugin: oct-storage-bench`, `spec.href: /community-tools/storage/bench` (must match `console-extensions.json`), `spec.versions[]` with semver + `openshift` and a **public combined image tag that exists**.
+Storefront `catalog/community.yaml`: `metadata.name: oct-storage-bench`, `consolePlugin: oct-storage-bench`, `spec.href: /community-tools/storage/bench` (must match `console-extensions.json`), `spec.versions[]` with semver + `openshift` and a **public combined image tag that exists**. From 0.2.1 the rows also carry `gitRef`, `deployURL`, `deploySHA256` and `minStorefront` (see "Releasing").
 
 ## Verify
 

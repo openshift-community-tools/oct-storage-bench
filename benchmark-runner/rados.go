@@ -29,6 +29,9 @@ type RadosBenchRequest struct {
 	Tests       []string `json:"tests"`
 	KeepPool    bool     `json:"keepPool"`
 	Description string   `json:"description,omitempty"`
+	// writeLimit is the most the write test may write (bytes), from the free-space
+	// check: the object limit and the test pool's quota.
+	writeLimit int64
 }
 
 // RadosTestResult holds parsed rados bench output for one test mode.
@@ -116,6 +119,21 @@ func handleStartRadosBench(w http.ResponseWriter, r *http.Request) {
 
 	cephNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
 
+	// Check Ceph's free space before creating anything.
+	if running, bt, _ := isAnyBenchmarkRunning(); running {
+		writeError(w, http.StatusConflict,
+			fmt.Sprintf("A %s benchmark is already running. Wait for it to complete before starting another.", bt))
+		return
+	}
+	verdict := checkRadosCapacity(r.Context(), req.PoolName)
+	if !verdict.OK {
+		log.Printf("RADOS run refused by the free-space check: %s", verdict.Reason)
+		writeError(w, http.StatusConflict, verdict.Reason)
+		return
+	}
+	req.writeLimit = verdict.WriteBytes
+	log.Printf("RADOS pre-flight: %s can be written safely; write limit %s", humanBytes(verdict.SafeBytes), humanBytes(req.writeLimit))
+
 	ctx, cancel := context.WithCancel(context.Background())
 	id := fmt.Sprintf("rados-%d", time.Now().UnixMilli())
 	job := &benchmarkJob{
@@ -185,9 +203,12 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 		return
 	}
 
-	// From here on the run removes its Job and test pool (unless kept) however it
-	// ends, also when cancelled (even during the pool's creation), and keeps the
-	// one-benchmark lock until then. The Ceph config Secret goes after them.
+	// From here on the run removes its Job, the Ceph config Secret and the test pool
+	// (unless kept) however it ends, also when cancelled (even during the pool's
+	// creation), and keeps the one-benchmark lock until then. Every path that ends the
+	// run with a status of its own (fail, complete) cleans up first, so a warning
+	// about the pool is in the status when the UI reads the final state. A cancel is
+	// final at once; the UI waits for the lock to be released and reads it then.
 	cleanedUp := false
 	cleanupRun := func() {
 		if cleanedUp {
@@ -198,33 +219,62 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 		_ = clientset.BatchV1().Jobs(jobNS).Delete(context.Background(), job.ID, metav1.DeleteOptions{
 			PropagationPolicy: &propagation,
 		})
-		if !req.KeepPool {
-			cleanupTestPool(req.PoolName)
+		// The Secret holds the admin keyring: remove it before waiting for the pool.
+		deleteCephConfig(clientset, cephNS, secretUID)
+		if req.KeepPool {
+			return
+		}
+		job.setProgress("Cleaning up test pool...")
+		deleted, err := cleanupTestPool(req.PoolName)
+		if err != nil {
+			job.setWarning(fmt.Sprintf("Could not delete the test pool %s/%s: %v. Delete the CephBlockPool yourself.", cephNS, req.PoolName, err))
+		} else if deleted {
+			if warning := waitPoolGone(req.PoolName); warning != "" {
+				job.setWarning(warning)
+			}
 		}
 	}
 	defer cleanupRun()
+	// failRun cleans up, then fails the run.
+	failRun := func(msg string) {
+		cleanupRun()
+		job.fail(msg)
+	}
 
-	// Step 2: Create test pool
+	// Step 2: Create test pool. A pool this run creates is deleted as a whole at the
+	// end (unless kept), so the script doesn't remove the benchmark objects one by
+	// one. A pool that already exists is reused as it is; then the script removes
+	// the objects, because the pool may stay (it is kept, or not ours to delete).
 	job.setProgress(fmt.Sprintf("Creating test pool '%s'...", req.PoolName))
-	if err := createTestPool(req.PoolName); err != nil {
+	createdPool := false
+	if err := createTestPool(req.PoolName, req.writeLimit); err != nil {
 		if !strings.Contains(err.Error(), "already exists") {
-			job.fail(fmt.Sprintf("Failed to create test pool: %v", err))
+			failRun(fmt.Sprintf("Failed to create test pool: %v", err))
+			return
+		}
+		if poolBeingDeleted(req.PoolName) {
+			failRun(fmt.Sprintf("The test pool %s is still being deleted, from an earlier run. Wait until it is gone, or use another pool name. "+
+				"If it stays, Ceph may be HEALTH_ERR (for example an OSD is full); Rook doesn't delete pools then.", req.PoolName))
 			return
 		}
 		log.Printf("test pool %s already exists, reusing", req.PoolName)
+	} else {
+		createdPool = true
 	}
+	objectCleanup := !createdPool || req.KeepPool
 
 	if job.isCancelled() {
 		return
 	}
 
-	// Step 3: Wait for PG distribution
-	job.setProgress("Waiting for PG distribution...")
+	// Step 3: Wait for the pool (with its PG count and quota) to be Ready.
+	job.setProgress("Waiting for the test pool...")
 	if err := waitForPoolReady(ctx, req.PoolName, job); err != nil {
 		if job.isCancelled() {
 			return
 		}
-		log.Printf("pool ready check error (proceeding): %v", err)
+		failRun(err.Error())
+		return
 	}
 
 	if job.isCancelled() {
@@ -256,7 +306,7 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 						{
 							Name:    "rados-bench",
 							Image:   toolboxImage,
-							Command: radosCommand(req),
+							Command: radosCommand(req, objectCleanup, req.writeLimit),
 							VolumeMounts: []corev1.VolumeMount{
 								{
 									Name:      "ceph-config",
@@ -287,12 +337,12 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 
 	_, err = clientset.BatchV1().Jobs(jobNS).Create(ctx, jobObj, metav1.CreateOptions{})
 	if err != nil {
-		job.fail(fmt.Sprintf("create job: %v", err))
+		failRun(fmt.Sprintf("create job: %v", err))
 		return
 	}
 
 	totalTests := len(req.Tests)
-	job.setProgress(fmt.Sprintf("Running RADOS bench (0/%d tests)...", totalTests))
+	job.setProgress("Starting the benchmark pod...")
 
 	// Step 5: Poll job completion
 	timeout := benchTimeout(radosDuration*totalTests, totalTests)
@@ -305,21 +355,18 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 		}
 
 		if time.Now().After(deadline) {
-			job.fail(collectJobErrorDetails(clientset, jobNS, job.ID, timeoutMessage(timeout, jobNS, job.ID)))
+			failRun(collectJobErrorDetails(clientset, jobNS, job.ID, timeoutMessage(timeout, jobNS, job.ID)))
 			return
 		}
 
-		elapsed := int(time.Since(job.StartedAt).Seconds())
-		estTotal := radosDuration * totalTests
-		pct := 0
-		if estTotal > 0 {
-			pct = min(95, (elapsed*100)/estTotal)
+		// The phase comes from the markers the script prints.
+		if logs, err := collectJobLogs(clientset, jobNS, job.ID); err == nil {
+			job.setProgress(radosProgress(logs, req.Tests))
 		}
-		job.setProgress(fmt.Sprintf("Running RADOS bench... %d%% (%ds elapsed, ~%ds per test)", pct, elapsed, radosDuration))
 
 		k8sJob, err := clientset.BatchV1().Jobs(jobNS).Get(ctx, job.ID, metav1.GetOptions{})
 		if err != nil {
-			job.fail(fmt.Sprintf("get job: %v", err))
+			failRun(fmt.Sprintf("get job: %v", err))
 			return
 		}
 
@@ -328,33 +375,83 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 			logs, logErr := collectJobLogs(clientset, jobNS, job.ID)
 			var results []RadosTestResult
 			var radosErr error
-			if logErr != nil {
-				radosErr = fmt.Errorf("could not read the Job's output: %v", logErr)
+			var errMsg string
+			if refusal, refused := radosRefusal(logs); logErr == nil && refused {
+				// The script's own free-space check stopped the run before any test.
+				errMsg = refusal
 			} else {
-				results, radosErr = parseRadosOutput(logs, req.Tests)
+				if logErr != nil {
+					radosErr = fmt.Errorf("could not read the Job's output: %v", logErr)
+				} else {
+					results, radosErr = parseRadosOutput(logs, req.Tests)
+				}
+				// Work out the error while the pod still exists.
+				errMsg = jobOutcomeError(clientset, jobNS, job.ID, k8sJob, radosErr,
+					logErr == nil && strings.Contains(logs, radosMarker))
 			}
-			// Work out the error while the pod still exists.
-			errMsg := jobOutcomeError(clientset, jobNS, job.ID, k8sJob, radosErr,
-				logErr == nil && strings.Contains(logs, radosMarker))
 
 			// Clean up before finishing: complete() and fail() clear the progress
 			// text, so a finished run never shows "Cleaning up test pool...".
-			if !req.KeepPool {
-				job.setProgress("Cleaning up test pool...")
-			}
 			cleanupRun()
 			if errMsg != "" {
 				job.fail(errMsg)
 				return
 			}
+			// The config as run: the thread count the write test actually used.
+			config := req
+			config.Threads = radosThreads(req, req.writeLimit)
 			job.complete(map[string]interface{}{
-				"type":    "rados",
-				"config":  req,
-				"results": results,
+				"type":            "rados",
+				"config":          config,
+				"results":         results,
+				"writeLimitBytes": req.writeLimit,
 			}, logs)
 			return
 		}
 	}
+}
+
+// radosPhases are the script's markers, and the progress text for each.
+var radosPhases = map[string]string{
+	"CHECK":   "Checking Ceph free space...",
+	"REFUSED": "Ceph is low on free space; stopping...",
+	"CLEANUP": "Cleaning up benchmark objects...",
+}
+
+// radosTestNames are the test names shown in the progress text.
+var radosTestNames = map[string]string{"write": "write", "seq": "sequential read", "rand": "random read"}
+
+// radosProgress is the progress text for a running RADOS Job, from the last marker
+// in its output: "Running write (1/3)...", "Cleaning up benchmark objects...".
+func radosProgress(logs string, tests []string) string {
+	i := strings.LastIndex(logs, radosMarker)
+	if i < 0 {
+		return "Starting the benchmark pod..."
+	}
+	name, _, _ := strings.Cut(logs[i+len(radosMarker):], " ===")
+	if text, ok := radosPhases[name]; ok {
+		return text
+	}
+	for n, t := range tests {
+		if strings.ToUpper(t) == name {
+			return fmt.Sprintf("Running %s (%d/%d)...", radosTestNames[t], n+1, len(tests))
+		}
+	}
+	return "Running RADOS bench..."
+}
+
+// radosRefusedMarker starts the script's explanation when its free-space check
+// refuses to run.
+const radosRefusedMarker = "=== RADOS REFUSED ==="
+
+// radosRefusal is the error for a run the script refused to start, and whether it
+// did.
+func radosRefusal(logs string) (string, bool) {
+	_, after, found := strings.Cut(logs, radosRefusedMarker)
+	if !found {
+		return "", false
+	}
+	return "The benchmark did not run. " + strings.TrimSpace(after), true
 }
 
 // collectJobLogs reads stdout from the first pod of a Job.

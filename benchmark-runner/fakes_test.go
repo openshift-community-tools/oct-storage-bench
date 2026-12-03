@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -52,6 +54,9 @@ const (
 	jobFioPodDies
 	// The Job succeeds but its pod is gone, so its output can't be read.
 	jobSucceedsNoPod
+	// The script's own free-space check refuses to run (Ceph turned nearfull after
+	// the runner's check): it prints the refusal and exits 3, so the Job fails.
+	jobRadosRefused
 )
 
 // fakeCluster is an ODF cluster as the runner sees it: the Rook secrets and
@@ -87,7 +92,7 @@ func newFakeCluster(t *testing.T, outcome jobOutcome) *fakeCluster {
 		switch outcome {
 		case jobSucceeds, jobSucceedsNoPod:
 			job.Status.Succeeded = 1
-		case jobFails, jobFioNoSpace, jobRadosSeqFails, jobFioPodDies:
+		case jobFails, jobFioNoSpace, jobRadosSeqFails, jobFioPodDies, jobRadosRefused:
 			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Message: "BackoffLimitExceeded"}}
 		}
 		// The Job controller's pod, so the runner can find it and read its logs.
@@ -146,10 +151,17 @@ func fakeFioLogs(cmd []string, outcome jobOutcome) string {
 }
 
 // fakeRadosLogs is what radosScript prints for the tests in its command (arguments
-// after "rados-bench": pool threads size duration, then the tests).
+// after "rados-bench": pool threads size duration cleanup max-objects write-bytes,
+// then the tests).
 func fakeRadosLogs(cmd []string, outcome jobOutcome) string {
 	var b strings.Builder
-	for _, test := range cmd[8:] {
+	b.WriteString("=== RADOS CHECK ===\n")
+	if outcome == jobRadosRefused {
+		b.WriteString("=== RADOS REFUSED ===\nCeph is low on free space. A benchmark could fill an OSD, and a full OSD stops writes to every pool on the cluster. Free up space or add capacity first.\n" +
+			"[WRN] OSD_NEARFULL: 1 nearfull osd(s)\n")
+		return b.String()
+	}
+	for _, test := range cmd[11:] {
 		fmt.Fprintf(&b, "=== RADOS %s ===\n", strings.ToUpper(test))
 		if test == "seq" && outcome == jobRadosSeqFails {
 			b.WriteString("hints = 1\nbenchmark_data_bench-pod_1_object0 is not correct!\n" +
@@ -158,6 +170,9 @@ func fakeRadosLogs(cmd []string, outcome jobOutcome) string {
 			continue
 		}
 		b.WriteString(radosGoodOutput)
+	}
+	if cmd[8] == "1" {
+		b.WriteString("=== RADOS CLEANUP ===\nRemoved 1234 objects\n")
 	}
 	return b.String()
 }
@@ -266,6 +281,30 @@ var testEnv struct {
 	sync.Mutex
 	fc      *fakeCluster
 	timeout time.Duration // benchTimeout override; 0 means the real one
+	// capacity is what the Ceph mgr metrics say (healthyCeph unless a test sets
+	// it), or capErr when they can't be read.
+	capacity *cephCapacity
+	capErr   error
+	capNS    string // the Ceph namespace of the last metrics read
+	// capMissingNS has no metrics Service: reading its metrics is "no such host".
+	capMissingNS string
+}
+
+// healthyCeph is a cluster with plenty of room: 30 TB raw, 10 TB of it free for
+// every pool, no nearfull OSDs.
+func healthyCeph() *cephCapacity {
+	return &cephCapacity{Health: "HEALTH_OK", RatiosKnown: true, NearfullRatio: 0.75, FullRatio: 0.85, TotalBytes: 30e12,
+		Pools: map[string]cephPool{
+			"odf-storagecluster-cephblockpool": {RawPerByte: 3, AvailRaw: 10e12},
+			"fast-pool":                        {RawPerByte: 2, AvailRaw: 10e12},
+		}}
+}
+
+// useCapacity makes the Ceph mgr metrics return c, or fail with err.
+func useCapacity(c *cephCapacity, err error) {
+	testEnv.Lock()
+	testEnv.capacity, testEnv.capErr = c, err
+	testEnv.Unlock()
 }
 
 func TestMain(m *testing.M) {
@@ -287,6 +326,16 @@ func TestMain(m *testing.M) {
 		}
 		return realTimeout(runSeconds, tests)
 	}
+	fetchCephCapacity = func(_ context.Context, namespace string) (*cephCapacity, error) {
+		testEnv.Lock()
+		defer testEnv.Unlock()
+		testEnv.capNS = namespace
+		if namespace == testEnv.capMissingNS {
+			return nil, &net.DNSError{Err: "no such host", Name: "rook-ceph-mgr." + namespace + ".svc", IsNotFound: true}
+		}
+		return testEnv.capacity, testEnv.capErr
+	}
+	poolDeleteWait = 20 * time.Millisecond
 	os.Setenv("NAMESPACE", testBenchNS)
 	os.Setenv("CEPH_NAMESPACE", testCephNS)
 	os.Exit(m.Run())
@@ -297,6 +346,7 @@ func useCluster(t *testing.T, fc *fakeCluster) {
 	t.Helper()
 	testEnv.Lock()
 	testEnv.fc, testEnv.timeout = fc, 0
+	testEnv.capacity, testEnv.capErr, testEnv.capMissingNS = healthyCeph(), nil, ""
 	testEnv.Unlock()
 	resetBenchmarks()
 	// A run's goroutine cleans up before it releases the lock; let it finish here

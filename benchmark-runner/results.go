@@ -27,15 +27,18 @@ type benchmarkJob struct {
 	Progress      string                 `json:"progress,omitempty"`
 	Result        map[string]interface{} `json:"result,omitempty"`
 	Error         string                 `json:"error,omitempty"`
-	Logs          string                 `json:"-"`
-	Description   string                 `json:"description,omitempty"`
-	ctx           context.Context
-	cancelFunc    context.CancelFunc
-	jobName       string
-	jobNamespace  string
-	pvcName       string
-	poolName      string
-	keepPool      bool
+	// Warning is a problem found while cleaning up (the test pool could not be
+	// deleted). Unlike Progress it stays after the run ends, also after a cancel.
+	Warning      string `json:"warning,omitempty"`
+	Logs         string `json:"-"`
+	Description  string `json:"description,omitempty"`
+	ctx          context.Context
+	cancelFunc   context.CancelFunc
+	jobName      string
+	jobNamespace string
+	pvcName      string
+	poolName     string
+	keepPool     bool
 	// active is true from registration until the run's goroutine has returned and
 	// cleaned up, also after a cancel. It holds the one-benchmark-at-a-time lock.
 	active bool
@@ -116,6 +119,13 @@ func (j *benchmarkJob) setProgress(msg string) {
 		return
 	}
 	j.Progress = msg
+}
+
+// setWarning records a cleanup problem; it is kept after the run ends.
+func (j *benchmarkJob) setWarning(msg string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.Warning = msg
 }
 
 func (j *benchmarkJob) complete(result map[string]interface{}, logs string) {
@@ -252,6 +262,9 @@ func handleBenchmarkStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if job.Error != "" {
 		resp["error"] = job.Error
+	}
+	if job.Warning != "" {
+		resp["warning"] = job.Warning
 	}
 	if job.Logs != "" {
 		resp["logs"] = job.Logs

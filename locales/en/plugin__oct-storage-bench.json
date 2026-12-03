@@ -114,5 +114,15 @@
   "finished": "finished",
   "Could not delete the result": "Could not delete the result",
   "Could not cancel the benchmark": "Could not cancel the benchmark",
-  "Reads the objects the write test leaves, so it needs Write.": "Reads the objects the write test leaves, so it needs Write."
+  "Reads the objects the write test leaves, so it needs Write.": "Reads the objects the write test leaves, so it needs Write.",
+  "Checking Ceph free space...": "Checking Ceph free space...",
+  "Could not check Ceph free space": "Could not check Ceph free space",
+  "Not enough free space in Ceph to run this benchmark": "Not enough free space in Ceph to run this benchmark",
+  "Check again": "Check again",
+  "Ceph free space": "Ceph free space",
+  "{{safe}} can be written before the fullest OSD reaches its nearfull ratio ({{nearfull}}). This run writes at most {{write}}.": "{{safe}} can be written before the fullest OSD reaches its nearfull ratio ({{nearfull}}). This run writes at most {{write}}.",
+  "The test pool was not removed": "The test pool was not removed",
+  "{{safe}} can be written before the fullest OSD reaches its nearfull ratio. This run writes at most {{write}}.": "{{safe}} can be written before the fullest OSD reaches its nearfull ratio. This run writes at most {{write}}.",
+  "Removing the test pool...": "Removing the test pool...",
+  "Starts with bench-. The pool is created for the run and deleted after it, unless kept.": "Starts with bench-. The pool is created for the run and deleted after it, unless kept."
 }

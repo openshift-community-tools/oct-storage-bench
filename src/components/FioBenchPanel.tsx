@@ -42,10 +42,12 @@ import {
   startFioBench,
   getBenchmarkStatus,
   cancelBenchmark,
+  getFioCapacity,
 } from '../utils/benchmark-api';
 import { errorStatus, errorText } from '../utils/http';
 import BenchmarkResults from './BenchmarkResults';
 import LiveOutput from './LiveOutput';
+import CapacityNotice, { useCapacity } from './CapacityNotice';
 
 interface FioBenchPanelProps {
   runs: BenchmarkRun[];
@@ -101,6 +103,14 @@ const FioBenchPanel: FC<FioBenchPanelProps> = ({
       .finally(() => setScLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // On Ceph storage: its free space for this StorageClass and PVC size, checked
+  // again after each run.
+  const capacity = useCapacity(
+    running || !config.storageClass ? '' : `${config.storageClass}|${config.pvcSize}`,
+    () => getFioCapacity(config.storageClass, config.pvcSize),
+  );
+  const refused = capacity.verdict !== null && !capacity.verdict.ok;
 
   // Clean up poll on unmount
   useEffect(() => {
@@ -512,6 +522,15 @@ const FioBenchPanel: FC<FioBenchPanelProps> = ({
           </Alert>
         )}
 
+        {!running && !disabled && (
+          <CapacityNotice
+            verdict={capacity.verdict}
+            loading={capacity.loading}
+            error={capacity.error}
+            onRefresh={capacity.refresh}
+          />
+        )}
+
         {cancelError && (
           <Alert
             variant="danger"
@@ -529,7 +548,7 @@ const FioBenchPanel: FC<FioBenchPanelProps> = ({
               <Button
                 variant="primary"
                 onClick={handleRun}
-                isDisabled={running || disabled || config.workloads.length === 0}
+                isDisabled={running || disabled || refused || config.workloads.length === 0}
                 isLoading={running}
               >
                 {running ? t('Running...') : t('Run Benchmark')}

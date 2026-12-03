@@ -7,8 +7,9 @@ A storage benchmarking tool for the OpenShift Console. Benchmark storage perform
 ## Features
 
 - **RADOS Bench** — Low-level Ceph RADOS object store benchmark (write, sequential read, random read) with automatic test pool creation and cleanup. Multus-aware: detects the Ceph OSD network and annotates benchmark pods so they can reach OSDs on Multus subnets.
-- **FIO Bench** — Flexible I/O tester for PVC-backed block storage. Supports 6 workload profiles (random read/write/mixed, sequential read/write/mixed) with configurable I/O depth, jobs, and duration. Works on **any** cluster with block storage — no ODF required.
-- **ODF Detection** — Automatically detects ODF/Ceph availability; disables RADOS if not present.
+- **FIO Bench** — Flexible I/O tester for PVC-backed block storage. Supports 6 workload profiles (random read/write/mixed, sequential read/write/mixed) with configurable I/O depth, jobs, and duration. Benchmarks **any** StorageClass, Ceph or not (Storage Bench itself needs ODF installed, see [Requirements](#requirements)).
+- **ODF Detection** — Automatically detects whether ODF has a Ceph cluster; disables RADOS if not.
+- **Free-space check** — Before a RADOS run, or a FIO run on Ceph storage, the runner checks Ceph's free space and refuses to start while any OSD or pool is nearfull, backfillfull or full, or when the run could push the fullest OSD past Ceph's nearfull ratio. The page shows the free space and the reason before you start.
 - **Live Output** — Real-time terminal view of benchmark console output while running (poll-based, every 4s).
 - **Cancel** — Cancel running benchmarks with full resource cleanup (K8s Jobs, PVCs, test pools).
 - **History** — Browse past results stored in a ConfigMap. Add optional descriptions to label your runs.
@@ -48,7 +49,7 @@ A storage benchmarking tool for the OpenShift Console. Benchmark storage perform
 | Plugin ID | `oct-storage-bench` |
 | Route | `/community-tools/storage/bench` |
 | Namespace | `oct-storage-bench` |
-| Version | `0.2.0` |
+| Version | `0.2.1` |
 | Proxy alias | `benchmark-runner` |
 
 ## Image tags
@@ -56,10 +57,10 @@ A storage benchmarking tool for the OpenShift Console. Benchmark storage perform
 Image tags follow the `<semver>-ocp<major.minor>` convention:
 
 ```
-quay.io/openshift-community-tools/oct-storage-bench:0.2.0-ocp4.22
-quay.io/openshift-community-tools/oct-storage-bench:0.2.0-ocp4.21
-quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.0-ocp4.22
-quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.0-ocp4.21
+quay.io/openshift-community-tools/oct-storage-bench:0.2.1-ocp4.22
+quay.io/openshift-community-tools/oct-storage-bench:0.2.1-ocp4.21
+quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.1-ocp4.22
+quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.1-ocp4.21
 ```
 
 ## Quick start
@@ -72,7 +73,19 @@ quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.0-ocp4.21
 4. Reload the console when prompted.
 5. Open **Community Tools** → **Storage** → **Storage Bench**.
 
+ODF must be installed first (see [Requirements](#requirements)): the storefront refuses to add Storage Bench on a cluster without the `openshift-storage` namespace.
+
+Storage Bench 0.2.1 and later need storefront 1.7.0 or later. They reach the storefront through its catalog, without a storefront update: each release publishes its own install bundle (see [Releases](#releases)).
+
 ### Manual install
+
+Each release from 0.2.1 on has one file with everything, its images pinned by digest:
+
+```bash
+oc apply -f https://raw.githubusercontent.com/openshift-community-tools/oct-storage-bench/v0.2.1/deploy/bundle.yaml
+```
+
+Or apply the manifests in `deploy/` one by one (they name images by tag):
 
 ```bash
 oc apply -f deploy/namespace.yaml
@@ -96,18 +109,34 @@ Cluster admins can do all of this. To let others run FIO benchmarks, for example
 
 ## RADOS Bench details
 
-- Creates a **CephBlockPool** CR (`bench-test` by default, 3 replicas). Ceph's PG autoscaler sets its PG count, as for any other ODF pool.
-- Waits for PG distribution before starting (up to 5 min timeout).
+- Checks Ceph's free space first (see below); a refused run creates nothing.
+- Creates a **CephBlockPool** CR (`bench-test` by default; names start with `bench-`, and a name that is already a Ceph pool is refused unless it is a kept Storage Bench pool; 3 replicas) with 32 PGs (autoscaler off for this pool, so the benchmark spreads over the OSDs instead of the 1 PG the autoscaler starts a new pool with) and a quota (`max_bytes`) of the run's write limit.
+- Waits for the pool to be Ready (up to 5 min); the run fails if it isn't.
 - Uses the **Ceph v20 toolbox image** (`quay.io/ceph/ceph:v20`).
 - Authenticates via `rook-ceph-admin-keyring` or `rook-ceph-client.admin` secret.
 - Runs Jobs in the **openshift-storage** namespace so pods inherit Multus networking.
 - Detects Ceph Multus network from `rook-ceph-tools` or OSD pod annotations.
-- Supports write, sequential read, and random read tests (30s per phase).
-- Auto-cleans up test pool after results (optional "Keep pool" checkbox).
+- Supports write, sequential read, and random read tests (30s per phase). The write test stops at its write limit (`--max-objects`, with no more threads than objects): 10 GiB by default, less when less is safe. Objects are 4K to 64M. Every rados command has a time limit, so a write blocked by a full pool fails the test instead of hanging.
+- Progress shows the phase: checking free space, running each test, collecting results, removing the pool.
+- Deletes its test pool after results (optional "Keep pool" checkbox), which removes the benchmark objects with it. Only a kept pool, or a pool that already existed, has its objects removed one by one (`rados cleanup`).
+- If Rook doesn't remove the deleted test pool within 2 minutes (it doesn't delete pools while Ceph is HEALTH_ERR), the run shows a warning with the command that removes it. A pool that is still being deleted is never reused.
 - If a rados test fails, the run fails with rados's error message instead of completing with that test's results missing.
+
+## Free-space check
+
+The runner reads Ceph's free space from the Ceph mgr's Prometheus metrics (`http://rook-ceph-mgr.<ceph namespace>.svc:9283/metrics`; ODF enables this mgr module), so the check needs no Ceph credentials. For FIO the namespace is the StorageClass's `clusterID`. A run is refused, before anything is created, when:
+
+- Ceph is HEALTH_ERR, or any OSD or pool is nearfull, backfillfull or full (Ceph health checks `OSD_NEARFULL`, `OSD_BACKFILLFULL`, `OSD_FULL` and the `POOL_` ones);
+- the run's worst-case write doesn't fit in the safe space. The safe space is what a pool can take before its fullest OSD reaches Ceph's **nearfull** ratio: Ceph's own figure for the full ratio (`avail_raw`, the raw bytes behind `MAX AVAIL`) minus `(full_ratio - nearfull_ratio) × raw capacity`, divided by the pool's replication. The worst-case write is the RADOS write limit, or the PVC size for FIO;
+- the metrics can't be read (for RADOS, and for FIO on Ceph storage), or don't list the StorageClass's pool.
+
+Ceph before version 20 doesn't export its nearfull and full ratios; the check then assumes the default margin between them (10% of the raw capacity) and says so. A FIO run on storage that isn't Ceph is not checked.
+
+Right before writing, the RADOS bench pod checks again with the Ceph CLI: Ceph health, and every up and in OSD against Ceph's nearfull ratio. An OSD can receive the whole write when placement is uneven, so each one must have room for all of it. This check is exact, current, and works on every Ceph version.
 
 ## FIO Bench details
 
+- On Ceph RBD or CephFS StorageClasses, checks the pool's free space first (see above).
 - Creates a **temporary PVC** from the selected StorageClass (deleted after run).
 - Runs Jobs in the **oct-storage-bench** namespace.
 - 6 workload profiles: `randread`, `randwrite`, `randrw` (70/30), `read`, `write`, `rw` (50/50).
@@ -124,6 +153,9 @@ Cluster admins can do all of this. To let others run FIO benchmarks, for example
 | `RADOS_TOOLBOX_IMAGE` | `quay.io/ceph/ceph:v20` | Ceph toolbox image for RADOS jobs |
 | `FIO_IMAGE` | `quay.io/cloud-bulldozer/fio:latest` | FIO container image |
 | `CEPH_NAMESPACE` | `openshift-storage` | Namespace where Ceph/ODF is installed |
+| `CEPH_METRICS_URL` | `http://rook-ceph-mgr.<CEPH_NAMESPACE>.svc:9283/metrics` | Ceph mgr Prometheus endpoint for the free-space check |
+| `RADOS_MAX_WRITE` | `10Gi` | Most a RADOS write test writes (at least `1Gi`); also the test pool's quota |
+| `RADOS_POOL_PGS` | `32` | PG count of the temporary RADOS test pool (1-1024) |
 | `NAMESPACE` | `oct-storage-bench` | Plugin namespace for FIO jobs and results |
 | `TLS_CERT` | `/var/serving-cert/tls.crt` | TLS certificate path |
 | `TLS_KEY` | `/var/serving-cert/tls.key` | TLS key path |
@@ -151,8 +183,12 @@ yarn lint
 ## Requirements
 
 - OpenShift 4.21+ (PatternFly 6)
-- ODF/Rook-Ceph installed (for RADOS bench; FIO works without it)
+- **ODF installed, for FIO too.** The install includes a Role and RoleBinding in the `openshift-storage` namespace (for RADOS), so the storefront refuses to add Storage Bench on a cluster without that namespace, and a manual `oc apply` fails on those objects. FIO itself benchmarks any StorageClass, but Storage Bench can't be installed without ODF yet. Moving the RADOS permissions out of the base install, so FIO works without ODF, is a known follow-up.
 - The benchmark runner's own RBAC (`deploy/rbac.yaml`) is limited to the `oct-storage-bench` and `openshift-storage` namespaces, plus listing StorageClasses; it reads only the named Rook secrets it needs
+
+## Releases
+
+Each release publishes `deploy/bundle.yaml` at its `v<version>` tag, rendered from `deploy/` with the storefront's `scripts/render-module-bundle.sh`, which pins every image by digest. The storefront catalog points at that commit and checks the file's sha256, so a Storage Bench release doesn't need a storefront release. The maintainer steps are in [AGENTS.md](AGENTS.md) ("Releasing").
 
 ## License
 

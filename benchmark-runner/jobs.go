@@ -52,22 +52,76 @@ func timeoutMessage(d time.Duration, namespace, jobName string) string {
 // arguments ($1, $2, ...), so the shell never parses them as code; they are also
 // validated in the handlers (validate.go).
 
-// radosScript runs the selected rados bench modes in order, then removes the
-// benchmark objects. Arguments: pool threads object-size duration test...
+// radosScript runs the selected rados bench modes in order. Arguments: pool threads
+// object-size duration cleanup max-objects write-bytes test...
+//
+// First it checks Ceph right before writing (=== RADOS CHECK ===), and refuses to run
+// (=== RADOS REFUSED ===, its reason, exit 3) when Ceph is HEALTH_ERR, any OSD or
+// pool is nearfull, backfillfull or full (muted or not), or any up and in OSD has
+// less room than write-bytes before Ceph's nearfull ratio (from "ceph osd dump"); it
+// also refuses when it can't read the OSDs' usage or finds no up and in OSD in it. An
+// OSD holds at most one copy of each object, so it can receive up to the whole write
+// when placement is uneven. The runner's own check (capacity.go) uses the mgr
+// metrics, which can be a few seconds old and assume an even spread; this one is
+// current and exact.
+//
+// The write test writes at most max-objects objects (the runner's write limit, see
+// capacity.go; threads is never more than max-objects), and every rados command has a
+// time limit, so an operation blocked by a full pool or quota fails the test instead
+// of hanging until the runner's timeout.
+//
+// cleanup is 1 when the benchmark objects must be removed afterwards (=== RADOS
+// CLEANUP ===): a kept or reused pool. The runner's own temporary pool is deleted as a
+// whole instead, which is much faster than removing the objects one by one.
+//
 // A failed test doesn't stop the later ones (each still prints its marker and
 // output, so the logs show the error) or the cleanup, but the script then exits with
 // its status, so the Job fails.
-const radosScript = `pool=$1 threads=$2 size=$3 duration=$4
-shift 4
+const radosScript = `pool=$1 threads=$2 size=$3 duration=$4 cleanup=$5 maxobjects=$6 writebytes=$7
+shift 7
+refuse() {
+  echo '=== RADOS REFUSED ==='
+  printf '%s\n' "$@"
+  exit 3
+}
+echo '=== RADOS CHECK ==='
+health=$(timeout -k 10 60 ceph health detail 2>&1) ||
+  refuse "Could not read the Ceph cluster's health, so the benchmark did not run:" "$(printf '%s\n' "$health" | tail -n 3)"
+case $health in
+  HEALTH_ERR*) refuse 'Ceph is HEALTH_ERR, so the benchmark did not run. Fix the cluster health first.' "$(printf '%s\n' "$health" | grep -F '[ERR]')" ;;
+esac
+low=$(printf '%s\n' "$health" | grep -E '\[(WRN|ERR)\] (OSD|POOL)_(NEAR|BACKFILL)?FULL:')
+[ -z "$low" ] ||
+  refuse 'Ceph is low on free space. A benchmark could fill an OSD, and a full OSD stops writes to every pool on the cluster. Free up space or add capacity first.' "$low"
+{ timeout -k 10 60 ceph osd df -f json > /tmp/osd-df.json && timeout -k 10 60 ceph osd dump -f json > /tmp/osd-dump.json; } 2> /tmp/osd.err ||
+  refuse "Could not read the OSDs' usage, so the benchmark did not run:" "$(tail -n 3 /tmp/osd.err)"
+tight=$(jq -rn --slurpfile df /tmp/osd-df.json --slurpfile dump /tmp/osd-dump.json --argjson w "$writebytes" '
+    $dump[0].nearfull_ratio as $near
+    | [$dump[0].osds[] | select(.up == 1 and .in == 1) | .osd] as $ids
+    | [$df[0].nodes[] | select(.id as $i | any($ids[]; . == $i))] as $osds
+    | if ($osds | length) == 0 then error("no up and in OSDs in the OSD usage") else $osds[] end
+    | (($near * .kb - .kb_used) * 1024) as $room
+    | select($room < $w)
+    | "osd.\(.id): \(.utilization | floor)% used, \([$room, 0] | max / 1048576 | floor) MiB left before the nearfull ratio (\($near * 100 | round)%)"' 2> /tmp/jq.err) ||
+  refuse "Could not check the OSDs' usage, so the benchmark did not run:" "$(tail -n 3 /tmp/jq.err)"
+[ -z "$tight" ] ||
+  refuse "The write test writes up to $((writebytes >> 20)) MiB, and one OSD can receive all of it. These OSDs have less room than that before Ceph's nearfull ratio, so the benchmark did not run. Free up space first." "$tight"
+limit=$((duration + 120))
 status=0
 for t in "$@"; do
   case $t in
-    write) echo '=== RADOS WRITE ===' && rados bench -p "$pool" "$duration" write --no-cleanup -t "$threads" -b "$size" 2>&1 ;;
-    seq) echo '=== RADOS SEQ ===' && rados bench -p "$pool" "$duration" seq -t "$threads" 2>&1 ;;
-    rand) echo '=== RADOS RAND ===' && rados bench -p "$pool" "$duration" rand -t "$threads" 2>&1 ;;
-  esac || status=$?
+    write) echo '=== RADOS WRITE ===' && timeout -k 10 "$limit" rados bench -p "$pool" "$duration" write --no-cleanup --max-objects "$maxobjects" -t "$threads" -b "$size" 2>&1 ;;
+    seq) echo '=== RADOS SEQ ===' && timeout -k 10 "$limit" rados bench -p "$pool" "$duration" seq -t "$threads" 2>&1 ;;
+    rand) echo '=== RADOS RAND ===' && timeout -k 10 "$limit" rados bench -p "$pool" "$duration" rand -t "$threads" 2>&1 ;;
+  esac || {
+    status=$?
+    [ "$status" = 124 ] && echo "rados bench did not finish within ${limit}s and was stopped (a full pool or quota blocks writes)"
+  }
 done
-rados -p "$pool" cleanup 2>&1 || true
+if [ "$cleanup" = 1 ]; then
+  echo '=== RADOS CLEANUP ==='
+  timeout -k 10 900 rados -p "$pool" cleanup 2>&1 || true
+fi
 exit $status`
 
 // fioScript runs one fio invocation per workload. Arguments: iodepth numjobs size
@@ -97,11 +151,37 @@ while [ "$#" -ge 5 ]; do
 done
 exit $status`
 
-// radosCommand is the RADOS bench container's command.
-func radosCommand(req RadosBenchRequest) []string {
+// radosCommand is the RADOS bench container's command. cleanup says whether the
+// script removes the benchmark objects (not needed when the pool is deleted), and
+// writeLimit is the most the write test may write, in bytes.
+func radosCommand(req RadosBenchRequest, cleanup bool, writeLimit int64) []string {
+	cleanupArg := "0"
+	if cleanup {
+		cleanupArg = "1"
+	}
+	maxObjects := radosMaxObjects(req.ObjectSize, writeLimit)
 	cmd := []string{"/bin/bash", "-c", radosScript, "rados-bench",
-		req.PoolName, strconv.Itoa(req.Threads), req.ObjectSize, strconv.Itoa(radosDuration)}
+		req.PoolName, strconv.Itoa(radosThreads(req, writeLimit)), req.ObjectSize, strconv.Itoa(radosDuration),
+		cleanupArg, strconv.FormatInt(maxObjects, 10), strconv.FormatInt(maxObjects*sizeBytes(radosSizeRe, req.ObjectSize), 10)}
 	return append(cmd, req.Tests...)
+}
+
+// radosThreads is the thread count the write runs with: rados starts one write per
+// thread before it checks --max-objects, so more threads than objects would write
+// more than the limit.
+func radosThreads(req RadosBenchRequest, writeLimit int64) int {
+	return int(min(int64(req.Threads), radosMaxObjects(req.ObjectSize, writeLimit)))
+}
+
+// radosMaxObjects is how many objects the write test may write: 90% of the write
+// limit, so the objects stay below the test pool's quota (the full limit) with room
+// for rados bench's own metadata object.
+func radosMaxObjects(objectSize string, writeLimit int64) int64 {
+	size := sizeBytes(radosSizeRe, objectSize)
+	if size <= 0 {
+		return 1
+	}
+	return max(1, writeLimit/10*9/size)
 }
 
 // fioWorkload returns the fio settings and run time (seconds) for one workload, or

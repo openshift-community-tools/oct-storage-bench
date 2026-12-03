@@ -15,6 +15,8 @@ import {
   TextInput,
   Progress,
   ProgressMeasureLocation,
+  HelperText,
+  HelperTextItem,
 } from '@patternfly/react-core';
 import {
   RadosBenchConfig,
@@ -29,10 +31,13 @@ import {
   startRadosBench,
   getBenchmarkStatus,
   cancelBenchmark,
+  getRadosCapacity,
+  getActiveBenchmark,
 } from '../utils/benchmark-api';
 import { errorStatus, errorText } from '../utils/http';
 import BenchmarkResults from './BenchmarkResults';
 import LiveOutput from './LiveOutput';
+import CapacityNotice, { useCapacity } from './CapacityNotice';
 
 interface RadosBenchPanelProps {
   runs: BenchmarkRun[];
@@ -62,6 +67,7 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
   const [progressPct, setProgressPct] = useState(0);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
   const pollRef = useRef<number | null>(null);
 
   // Keeps LiveOutput rendered after the benchmark finishes
@@ -80,6 +86,7 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
     setProgressPct(0);
     setCancelling(false);
     setCancelError(null);
+    setWarning(null);
     onBenchmarkStarted();
 
     let benchId: string | null = null;
@@ -102,6 +109,7 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
         }
 
         if (status.status === 'completed' || status.status === 'failed' || status.status === 'cancelled') {
+          if (status.warning) setWarning(status.warning);
           return {
             id: status.id,
             timestamp: new Date().toISOString(),
@@ -120,6 +128,21 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
       };
 
       const run = await poll();
+      if (run.status === 'cancelled') {
+        // A cancel is final at once; the runner then removes the Job and the test
+        // pool, holding its lock until done. Wait for that (up to 3 minutes), so a
+        // problem deleting the pool still shows.
+        setProgress(t('Removing the test pool...'));
+        for (let i = 0; i < 60; i++) {
+          const active = await getActiveBenchmark().catch(() => null);
+          if (!active || !active.running || active.id !== id) break;
+          await new Promise((resolve) => {
+            pollRef.current = window.setTimeout(resolve, 3000);
+          });
+        }
+        const final = await getBenchmarkStatus(id).catch(() => null);
+        if (final?.warning) setWarning(final.warning);
+      }
       setLatestRun(run);
       if (run.status === 'failed' && run.error) {
         setError(run.error);
@@ -141,7 +164,7 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
       setCancelError(null);
       onBenchmarkStopped();
     }
-  }, [config, description, onRunComplete, onBenchmarkStarted, onBenchmarkStopped]);
+  }, [config, description, onRunComplete, onBenchmarkStarted, onBenchmarkStopped, t]);
 
   const handleCancel = useCallback(async () => {
     if (!runningId) return;
@@ -173,6 +196,12 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
 
   const liveOutputId = running ? runningId : completedBenchId;
 
+  // Ceph's free space, checked again after each run.
+  const capacity = useCapacity(running || disabled ? '' : `rados|${config.poolName}`, () =>
+    getRadosCapacity(config.poolName),
+  );
+  const refused = capacity.verdict !== null && !capacity.verdict.ok;
+
   return (
     <div className="sb-form-section">
       <Form isHorizontal>
@@ -185,6 +214,11 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
               setConfig((prev) => ({ ...prev, poolName: val }))
             }
           />
+          <HelperText>
+            <HelperTextItem>
+              {t('Starts with bench-. The pool is created for the run and deleted after it, unless kept.')}
+            </HelperTextItem>
+          </HelperText>
         </FormGroup>
 
         {/* Object size */}
@@ -297,6 +331,26 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
           </Alert>
         )}
 
+        {warning && (
+          <Alert
+            variant="warning"
+            isInline
+            title={t('The test pool was not removed')}
+            actionClose={<AlertActionCloseButton onClose={() => setWarning(null)} />}
+          >
+            {warning}
+          </Alert>
+        )}
+
+        {!running && !disabled && (
+          <CapacityNotice
+            verdict={capacity.verdict}
+            loading={capacity.loading}
+            error={capacity.error}
+            onRefresh={capacity.refresh}
+          />
+        )}
+
         {cancelError && (
           <Alert
             variant="danger"
@@ -314,7 +368,7 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
               <Button
                 variant="primary"
                 onClick={handleRun}
-                isDisabled={running || disabled || config.tests.length === 0}
+                isDisabled={running || disabled || refused || config.tests.length === 0}
                 isLoading={running}
               >
                 {running ? t('Running...') : t('Run Benchmark')}

@@ -96,6 +96,20 @@ func handleStartFioBench(w http.ResponseWriter, r *http.Request) {
 
 	namespace := envOrDefault("NAMESPACE", "oct-storage-bench")
 
+	// On Ceph storage, check its free space before creating anything.
+	if running, bt, _ := isAnyBenchmarkRunning(); running {
+		writeError(w, http.StatusConflict,
+			fmt.Sprintf("A %s benchmark is already running. Wait for it to complete before starting another.", bt))
+		return
+	}
+	if verdict := checkFioCapacity(r.Context(), req.StorageClass, req.PvcSize); !verdict.OK {
+		log.Printf("FIO run refused by the free-space check: %s", verdict.Reason)
+		writeError(w, http.StatusConflict, verdict.Reason)
+		return
+	} else if verdict.CephBacked {
+		log.Printf("FIO pre-flight: Ceph pool %s can take %s safely; the PVC is %s", verdict.Pool, humanBytes(verdict.SafeBytes), humanBytes(verdict.WriteBytes))
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	id := fmt.Sprintf("fio-%d", time.Now().UnixMilli())
 	pvcName := fmt.Sprintf("fio-bench-%s", id)

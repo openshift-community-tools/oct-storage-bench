@@ -25,6 +25,11 @@ const (
 	maxDurationSec    = 3600
 	maxDescription    = 1024
 	maxPvcSizeDisplay = "100Ti"
+	// minRadosObjectBytes is the smallest RADOS object size (the UI's smallest).
+	minRadosObjectBytes = 4096
+	// radosPoolPrefix starts every RADOS test pool name, so a test pool can never
+	// be one of the cluster's own pools.
+	radosPoolPrefix = "bench-"
 )
 
 var (
@@ -86,6 +91,15 @@ func checkDescription(s string) error {
 
 // validateRadosRequest fills in defaults for omitted fields and rejects anything else
 // that isn't a plain, expected value.
+// checkRadosPoolName checks a RADOS test pool name: a Kubernetes name that starts
+// with radosPoolPrefix.
+func checkRadosPoolName(name string) error {
+	if validate.DNS1123Subdomain(name) != nil || !strings.HasPrefix(name, radosPoolPrefix) {
+		return errors.New("poolName must start with " + radosPoolPrefix + " and be a Kubernetes name: lowercase letters, digits, '-' and '.', ending with a letter or digit")
+	}
+	return nil
+}
+
 func validateRadosRequest(req *RadosBenchRequest) error {
 	if req.PoolName == "" {
 		req.PoolName = "bench-test"
@@ -115,11 +129,12 @@ func validateRadosRequest(req *RadosBenchRequest) error {
 	}
 	// Each test once, in the order they can run.
 	req.Tests = slices.DeleteFunc(slices.Clone(radosTestOrder), func(t string) bool { return !want[t] })
-	if validate.DNS1123Subdomain(req.PoolName) != nil {
-		return errors.New("poolName must be a Kubernetes name: lowercase letters, digits, '-' and '.', starting and ending with a letter or digit")
+	if err := checkRadosPoolName(req.PoolName); err != nil {
+		return err
 	}
-	if !sizeOK(radosSizeRe, req.ObjectSize) {
-		return errors.New("objectSize must be a size like 4M, 64K or 4096, between 512 bytes and 64M")
+	// Smaller objects take more raw space per byte than the write limit assumes.
+	if !sizeOK(radosSizeRe, req.ObjectSize) || sizeBytes(radosSizeRe, req.ObjectSize) < minRadosObjectBytes {
+		return errors.New("objectSize must be a size like 4M, 64K or 4096, between 4K and 64M")
 	}
 	if err := inRange("threads", req.Threads, 1, maxThreads); err != nil {
 		return err
