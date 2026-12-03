@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -242,7 +243,7 @@ func scenarioFioOutputUnreadable(t *testing.T, fc *fakeCluster) {
 func scenarioRadosTimesOut(t *testing.T, fc *fakeCluster) {
 	useCluster(t, fc)
 	useTimeout(20 * time.Millisecond)
-	job := startRados(t, fc, `{"poolName":"keep-me","tests":["write"],"keepPool":true}`)
+	job := startRados(t, fc, `{"poolName":"bench-keep-me","tests":["write"],"keepPool":true}`)
 	waitDone(t, job)
 	waitFor(t, "the Ceph config Secret to be deleted", func() bool { return !fc.exists(t, "secret", testCephNS, cephConfigName) })
 	if s, e := job.snapshot(); s != "failed" || !strings.Contains(e, "timed out") {
@@ -251,7 +252,7 @@ func scenarioRadosTimesOut(t *testing.T, fc *fakeCluster) {
 	if fc.exists(t, "job", testCephNS, job.ID) {
 		t.Error("the stuck Job must be deleted")
 	}
-	if !fc.exists(t, "pool", testCephNS, "keep-me") {
+	if !fc.exists(t, "pool", testCephNS, "bench-keep-me") {
 		t.Error("keepPool must be honoured on timeout")
 	}
 	// The lock is free again.
@@ -511,7 +512,8 @@ func TestOnlyOneBenchmarkStartsAtOnce(t *testing.T) {
 }
 
 // pgCount was validated but never reached the pool, so it is no longer part of the
-// API. Older UIs still send it: the request works and the pool is the same as always.
+// API. Older UIs still send it: the request works, and the pool gets the runner's PG
+// count. The test pool has a quota of the write limit from the free-space check.
 func TestPgCountFromOlderUIsIsIgnored(t *testing.T) {
 	fc := newFakeCluster(t, jobSucceeds)
 	useCluster(t, fc)
@@ -525,7 +527,13 @@ func TestPgCountFromOlderUIsIsIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec, _, _ := unstructured.NestedMap(obj.(*unstructured.Unstructured).Object, "spec")
-	if len(spec) != 2 || spec["failureDomain"] != "host" || spec["replicated"] == nil {
+	want := map[string]interface{}{
+		"failureDomain": "host",
+		"replicated":    map[string]interface{}{"size": int64(3)},
+		"parameters":    map[string]interface{}{"pg_autoscale_mode": "off", "pg_num": "32"},
+		"quotas":        map[string]interface{}{"maxSize": "10Gi"},
+	}
+	if !reflect.DeepEqual(spec, want) {
 		t.Errorf("pool spec: %v", spec)
 	}
 }

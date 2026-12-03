@@ -25,6 +25,28 @@ func validRados() RadosBenchRequest {
 	return RadosBenchRequest{PoolName: "bench-test", ObjectSize: "4M", Threads: 16, Tests: []string{"write", "seq", "rand"}}
 }
 
+// RADOS objects under 4K (the UI's smallest) take more raw space per byte than the
+// write limit assumes, and test pool names start with bench-.
+func TestRadosObjectSizeAndPoolName(t *testing.T) {
+	for _, c := range []struct {
+		size, pool string
+		ok         bool
+	}{
+		{"4K", "bench-test", true},
+		{"4096", "bench-x.y", true},
+		{"2K", "bench-test", false},
+		{"512", "bench-test", false},
+		{"4M", "my-pool", false},
+		{"4M", "bench-", false},
+	} {
+		r := validRados()
+		r.ObjectSize, r.PoolName = c.size, c.pool
+		if err := validateRadosRequest(&r); (err == nil) != c.ok {
+			t.Errorf("%s %s: %v", c.size, c.pool, err)
+		}
+	}
+}
+
 func validFio() FioBenchRequest {
 	return FioBenchRequest{StorageClass: "ocs-storagecluster-ceph-rbd", PvcSize: "10Gi", Workloads: []string{"rand-read"}, IODepth: 32, NumJobs: 4}
 }

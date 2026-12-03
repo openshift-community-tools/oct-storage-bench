@@ -9,6 +9,7 @@ import {
   ActiveBenchmarkResponse,
   OdfStatusResponse,
   BenchmarkLogsResponse,
+  CapacityVerdict,
 } from './benchmark-types';
 import { readResponse } from './http';
 
@@ -34,6 +35,20 @@ export function getOdfStatus(): Promise<OdfStatusResponse> {
 
 export function listStorageClasses(): Promise<StorageClassInfo[]> {
   return fetchJSON<StorageClassInfo[]>(`${PROXY_BASE}/api/v1/storageclasses`);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Ceph free space (the check the runner makes before a run)         */
+/* ------------------------------------------------------------------ */
+
+export function getRadosCapacity(poolName: string): Promise<CapacityVerdict> {
+  const q = new URLSearchParams({ type: 'rados', poolName });
+  return fetchJSON<CapacityVerdict>(`${PROXY_BASE}/api/v1/capacity?${q.toString()}`);
+}
+
+export function getFioCapacity(storageClass: string, pvcSize: string): Promise<CapacityVerdict> {
+  const q = new URLSearchParams({ type: 'fio', storageClass, pvcSize });
+  return fetchJSON<CapacityVerdict>(`${PROXY_BASE}/api/v1/capacity?${q.toString()}`);
 }
 
 /* ------------------------------------------------------------------ */

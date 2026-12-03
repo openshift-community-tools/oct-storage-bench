@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,9 +13,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
-// stubTools puts fake rados and fio on PATH. Each prints its arguments as
-// "tool [arg] [arg] ...", so a test sees exactly what the real tool would receive.
-// The stub exits 1 when one of its arguments equals $STUB_FAIL.
+// stubTools puts fake rados, fio and ceph on PATH. rados and fio print their
+// arguments as "tool [arg] [arg] ...", so a test sees exactly what the real tool
+// would receive. They exit with $STUB_CODE (default 1) when one of their arguments
+// equals $STUB_FAIL. ceph answers "ceph health detail" with $STUB_HEALTH (default
+// HEALTH_OK), and "ceph osd df/dump -f json" with two up and in OSDs with plenty of
+// room and one down OSD ($STUB_OSD_DF replaces the osd df file).
 func stubTools(t *testing.T) []string {
 	t.Helper()
 	dir := t.TempDir()
@@ -22,9 +26,25 @@ func stubTools(t *testing.T) []string {
 printf '%s' "$(basename "$0")"
 for a in "$@"; do printf ' [%s]' "$a"; done
 printf '\n'
-for a in "$@"; do [ -n "$STUB_FAIL" ] && [ "$a" = "$STUB_FAIL" ] && exit 1; done
+for a in "$@"; do [ -n "$STUB_FAIL" ] && [ "$a" = "$STUB_FAIL" ] && exit "${STUB_CODE:-1}"; done
 exit 0
 `
+	ceph := `#!/bin/sh
+d=$(dirname "$0")
+[ -n "$STUB_CEPH_WARN" ] && echo "$STUB_CEPH_WARN" >&2
+case "$*" in
+  "health detail") printf '%s\n' "${STUB_HEALTH:-HEALTH_OK}" ;;
+  "osd df -f json") cat "${STUB_OSD_DF:-$d/osd-df.json}" ;;
+  "osd dump -f json") cat "${STUB_OSD_DUMP:-$d/osd-dump.json}" ;;
+  *) exit 1 ;;
+esac
+`
+	files := map[string]string{"ceph": ceph, "osd-df.json": roomyOSDs, "osd-dump.json": osdDump}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, tool := range []string{"rados", "fio"} {
 		if err := os.WriteFile(filepath.Join(dir, tool), []byte(stub), 0o755); err != nil {
 			t.Fatal(err)
@@ -32,6 +52,23 @@ exit 0
 	}
 	return []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH")}
 }
+
+// ceph osd dump -f json (trimmed): osd.0 and osd.1 up and in, osd.2 down and out.
+const osdDump = `{"full_ratio":0.85,"backfillfull_ratio":0.8,"nearfull_ratio":0.75,
+  "osds":[{"osd":0,"up":1,"in":1},{"osd":1,"up":1,"in":1},{"osd":2,"up":0,"in":0}]}`
+
+// ceph osd df -f json (trimmed): 1 TiB OSDs, 10% used; the down OSD reports 0.
+const roomyOSDs = `{"nodes":[
+  {"id":0,"kb":1073741824,"kb_used":107374182,"utilization":10.0},
+  {"id":1,"kb":1073741824,"kb_used":107374182,"utilization":10.0},
+  {"id":2,"kb":0,"kb_used":0,"utilization":0}]}`
+
+// osd.1 is a 100 GiB OSD at 66.8%: 8.2 GiB left before nearfull (75%), less than
+// the 9 GiB write (2304 objects of 4M) that could land on it.
+const smallOSD = `{"nodes":[
+  {"id":0,"kb":1073741824,"kb_used":107374182,"utilization":10.0},
+  {"id":1,"kb":104857600,"kb_used":70000000,"utilization":66.76},
+  {"id":2,"kb":0,"kb_used":0,"utilization":0}]}`
 
 // runCommand runs a container command locally the way the container runtime would
 // (exec, no shell around it) and returns its output lines. The exit status is not
@@ -64,19 +101,26 @@ func bracket(tool string, args ...string) string {
 
 func TestRadosCommandRunsTheSameBenchmarksAsBefore(t *testing.T) {
 	req := RadosBenchRequest{PoolName: "bench-test", ObjectSize: "4M", Threads: 16, Tests: []string{"write", "seq", "rand"}}
-	cmd := radosCommand(req)
+	// A kept or reused pool: the objects are removed at the end.
+	cmd := radosCommand(req, true, 10<<30)
 	if cmd[2] != radosScript {
 		t.Fatal("the script must be the fixed radosScript")
 	}
 	got := runCommand(t, cmd)
-	// What the 0.1.x shell string ran, one tool invocation per line.
+	// What the 0.1.x shell string ran, one tool invocation per line, plus the
+	// free-space check and the object limit (10Gi limit, 90% of it in 4M objects).
+	if cmd[10] != "9663676416" {
+		t.Errorf("write bytes %s, want 2304 × 4 MiB", cmd[10])
+	}
 	want := []string{
+		"=== RADOS CHECK ===",
 		"=== RADOS WRITE ===",
-		bracket("rados", "bench", "-p", "bench-test", "30", "write", "--no-cleanup", "-t", "16", "-b", "4M"),
+		bracket("rados", "bench", "-p", "bench-test", "30", "write", "--no-cleanup", "--max-objects", "2304", "-t", "16", "-b", "4M"),
 		"=== RADOS SEQ ===",
 		bracket("rados", "bench", "-p", "bench-test", "30", "seq", "-t", "16"),
 		"=== RADOS RAND ===",
 		bracket("rados", "bench", "-p", "bench-test", "30", "rand", "-t", "16"),
+		"=== RADOS CLEANUP ===",
 		bracket("rados", "-p", "bench-test", "cleanup"),
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
@@ -99,6 +143,202 @@ func TestRadosCommandRunsTheSameBenchmarksAsBefore(t *testing.T) {
 	c.Env = stubTools(t)
 	if err := c.Run(); err != nil {
 		t.Errorf("all tests passed, but the script failed: %v", err)
+	}
+}
+
+// The runner deletes its own temporary pool, so the script doesn't remove the
+// objects one by one first (on a large write that took minutes, with the progress
+// stuck at 95%).
+func TestRadosScriptSkipsObjectCleanupForTheRunnersOwnPool(t *testing.T) {
+	cmd := radosCommand(RadosBenchRequest{PoolName: "bench-test", ObjectSize: "4M", Threads: 16, Tests: []string{"write"}}, false, 10<<30)
+	got := strings.Join(runCommand(t, cmd), "\n")
+	want := strings.Join([]string{
+		"=== RADOS CHECK ===",
+		"=== RADOS WRITE ===",
+		bracket("rados", "bench", "-p", "bench-test", "30", "write", "--no-cleanup", "--max-objects", "2304", "-t", "16", "-b", "4M"),
+	}, "\n")
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// The script checks Ceph's health right before writing, and doesn't run any test
+// while an OSD or pool is nearfull, backfillfull or full. Muted checks don't count.
+func TestRadosScriptRefusesWhenCephIsLowOnSpace(t *testing.T) {
+	cmd := radosCommand(RadosBenchRequest{PoolName: "bench-test", ObjectSize: "4M", Threads: 16, Tests: []string{"write"}}, true, 10<<30)
+	if _, err := os.Stat(cmd[0]); err != nil {
+		t.Skipf("%s not available", cmd[0])
+	}
+	run := func(health string) (string, int) {
+		c := exec.Command(cmd[0], cmd[1:]...)
+		c.Env = append(stubTools(t), "STUB_HEALTH="+health)
+		out, err := c.CombinedOutput()
+		code := 0
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code = exitErr.ExitCode()
+		}
+		return string(out), code
+	}
+	for _, health := range []string{
+		"HEALTH_WARN 11 nearfull osd(s)\n[WRN] OSD_NEARFULL: 11 nearfull osd(s)\n    osd.0 is near full",
+		"HEALTH_WARN 3 backfillfull osd(s)\n[WRN] OSD_BACKFILLFULL: 3 backfillfull osd(s)",
+		"HEALTH_ERR 1 full osd(s)\n[ERR] OSD_FULL: 1 full osd(s)\n[WRN] POOL_FULL: 15 pool(s) full",
+		// A muted check counts too, as in the runner's own check.
+		"HEALTH_OK (muted: OSD_NEARFULL)\n(MUTED, STICKY) [WRN] OSD_NEARFULL: 1 nearfull osd(s)",
+	} {
+		out, code := run(health)
+		if code != 3 || strings.Contains(out, "rados ") || !strings.Contains(out, "=== RADOS REFUSED ===") {
+			t.Errorf("health %q: exit %d, output:\n%s", health, code, out)
+		}
+		refusal, refused := radosRefusal(out)
+		if !refused || !strings.Contains(refusal, "FULL:") ||
+			!(strings.Contains(refusal, "low on free space") || strings.Contains(refusal, "HEALTH_ERR")) {
+			t.Errorf("refusal %q", refusal)
+		}
+	}
+	// Other warnings don't stop the run.
+	out, code := run("HEALTH_WARN 1 osds down\n[WRN] OSD_DOWN: 1 osds down")
+	if code != 0 || !strings.Contains(out, "rados [bench]") || strings.Contains(out, "REFUSED") {
+		t.Errorf("exit %d, output:\n%s", code, out)
+	}
+}
+
+// Right before writing, the script checks every up and in OSD against Ceph's
+// nearfull ratio (from ceph osd dump): one OSD can receive the whole write when
+// placement is uneven (an OSD holds at most one copy of each object).
+func TestRadosScriptRefusesWhenAnOSDHasNoRoomForTheWrite(t *testing.T) {
+	cmd := radosCommand(RadosBenchRequest{PoolName: "bench-test", ObjectSize: "4M", Threads: 16, Tests: []string{"write"}}, false, 10<<30)
+	if _, err := os.Stat(cmd[0]); err != nil {
+		t.Skipf("%s not available", cmd[0])
+	}
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available")
+	}
+	env := stubTools(t)
+	small := filepath.Join(t.TempDir(), "small.json")
+	if err := os.WriteFile(small, []byte(smallOSD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command(cmd[0], cmd[1:]...)
+	c.Env = append(env, "STUB_OSD_DF="+small)
+	out, err := c.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 || strings.Contains(string(out), "rados [bench]") {
+		t.Fatalf("exit %v, output:\n%s", err, out)
+	}
+	refusal, _ := radosRefusal(string(out))
+	if !strings.Contains(refusal, "writes up to 9216 MiB") || !strings.Contains(refusal, "osd.1: 66% used, 8440 MiB left before the nearfull ratio (75%)") ||
+		strings.Contains(refusal, "osd.0") || strings.Contains(refusal, "osd.2") {
+		t.Errorf("refusal %q", refusal)
+	}
+
+	run := func(extra ...string) (string, int) {
+		c := exec.Command(cmd[0], cmd[1:]...)
+		c.Env = append(append([]string{}, env...), extra...)
+		out, err := c.CombinedOutput()
+		code := 0
+		if errors.As(err, &exitErr) {
+			code = exitErr.ExitCode()
+		}
+		return string(out), code
+	}
+
+	// A warning ceph prints on stderr doesn't spoil the JSON.
+	if out, code := run("STUB_CEPH_WARN=warning: some CLI notice"); code != 0 || !strings.Contains(out, "rados [bench]") {
+		t.Errorf("stderr warning: exit %d, output:\n%s", code, out)
+	}
+
+	// Unreadable OSD usage: refused, with ceph's error.
+	out2, _ := run("STUB_OSD_DF=/nonexistent")
+	if refusal, refused := radosRefusal(out2); !refused || !strings.Contains(refusal, "Could not read the OSDs' usage") ||
+		!strings.Contains(refusal, "/nonexistent") || strings.Contains(refusal, "{") {
+		t.Errorf("unreadable: %q", refusal)
+	}
+
+	// No up and in OSD in the usage: refused, not passed.
+	allDown := filepath.Join(t.TempDir(), "down.json")
+	if err := os.WriteFile(allDown, []byte(`{"nearfull_ratio":0.75,"osds":[{"osd":0,"up":0,"in":0},{"osd":1,"up":0,"in":1}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out3, code := run("STUB_OSD_DUMP=" + allDown)
+	if refusal, refused := radosRefusal(out3); !refused || code != 3 || !strings.Contains(refusal, "no up and in OSDs") {
+		t.Errorf("no OSDs: exit %d, %q", code, refusal)
+	}
+}
+
+// A rados command that hangs (writes blocked by a full pool or quota) is stopped by
+// its time limit; the test fails with a message saying so.
+func TestRadosScriptReportsATimedOutTest(t *testing.T) {
+	cmd := radosCommand(RadosBenchRequest{PoolName: "bench-test", ObjectSize: "4M", Threads: 16, Tests: []string{"write", "seq"}}, false, 10<<30)
+	if _, err := os.Stat(cmd[0]); err != nil {
+		t.Skipf("%s not available", cmd[0])
+	}
+	c := exec.Command(cmd[0], cmd[1:]...)
+	c.Env = append(stubTools(t), "STUB_FAIL=write", "STUB_CODE=124")
+	out, err := c.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 124 {
+		t.Errorf("exit: %v", err)
+	}
+	if !strings.Contains(string(out), "did not finish within 150s") || !strings.Contains(string(out), "=== RADOS SEQ ===") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+// rados bench starts one write per thread before it checks --max-objects, so it
+// writes max(threads, max objects) objects: the command never has more threads than
+// objects, and the write stays under the limit for every size and thread count the
+// API allows.
+func TestRadosWriteStaysUnderTheLimit(t *testing.T) {
+	for _, c := range []struct {
+		size  string
+		limit int64
+		want  int64
+	}{
+		{"4M", 10 << 30, 2304},
+		{"64K", 1 << 30, 14745},
+		{"64M", 1 << 30, 14},
+		{"4M", 1, 1},
+	} {
+		if got := radosMaxObjects(c.size, c.limit); got != c.want {
+			t.Errorf("%s in %d: %d objects, want %d", c.size, c.limit, got, c.want)
+		}
+	}
+	for _, size := range []string{"4K", "64K", "4M", "16M", "64M"} {
+		for _, threads := range []int{1, 16, 64, maxThreads} {
+			for _, limit := range []int64{minRadosWrite, 10 << 30} {
+				cmd := radosCommand(RadosBenchRequest{PoolName: "bench-test", ObjectSize: size, Threads: threads, Tests: []string{"write"}}, false, limit)
+				t3, _ := strconv.ParseInt(cmd[5], 10, 64)
+				objects, _ := strconv.ParseInt(cmd[9], 10, 64)
+				written := max(t3, objects) * sizeBytes(radosSizeRe, size)
+				if written > limit || cmd[10] != strconv.FormatInt(objects*sizeBytes(radosSizeRe, size), 10) {
+					t.Errorf("%s × %d threads, limit %d: -t %s, %s objects, writes %d", size, threads, limit, cmd[5], cmd[9], written)
+				}
+			}
+		}
+	}
+	// 256 threads of 64M with a 1Gi limit: 14 threads.
+	if cmd := radosCommand(RadosBenchRequest{PoolName: "bench-test", ObjectSize: "64M", Threads: 256, Tests: []string{"write"}}, false, 1<<30); cmd[5] != "14" {
+		t.Errorf("threads %s, want 14", cmd[5])
+	}
+}
+
+func TestRadosProgressShowsThePhase(t *testing.T) {
+	tests := []string{"write", "seq", "rand"}
+	for _, c := range []struct{ logs, want string }{
+		{"", "Starting the benchmark pod..."},
+		{"=== RADOS CHECK ===\n", "Checking Ceph free space..."},
+		{"=== RADOS CHECK ===\n=== RADOS WRITE ===\n  sec Cur ops\n    1  16  20", "Running write (1/3)..."},
+		{"=== RADOS WRITE ===\n" + radosGoodOutput + "=== RADOS SEQ ===\n", "Running sequential read (2/3)..."},
+		{"=== RADOS RAND ===\n" + radosGoodOutput + "=== RADOS CLEANUP ===\n", "Cleaning up benchmark objects..."},
+	} {
+		if got := radosProgress(c.logs, tests); got != c.want {
+			t.Errorf("logs %q: %q, want %q", c.logs, got, c.want)
+		}
+	}
+	if got := radosProgress("=== RADOS WRITE ===\n", []string{"write"}); got != "Running write (1/1)..." {
+		t.Errorf("write only: %q", got)
 	}
 }
 
@@ -300,7 +540,7 @@ func TestJobCommandsNeverRunRequestValues(t *testing.T) {
 	canary := filepath.Join(t.TempDir(), "pwned")
 	payload := "4M; touch " + canary + "; $(touch " + canary + ") `touch " + canary + "` && touch " + canary
 
-	rados := radosCommand(RadosBenchRequest{PoolName: payload, ObjectSize: payload, Threads: 1, Tests: []string{"write", payload}})
+	rados := radosCommand(RadosBenchRequest{PoolName: payload, ObjectSize: payload, Threads: 1, Tests: []string{"write", payload}}, true, 10<<30)
 	got := strings.Join(runCommand(t, rados), "\n")
 	if !strings.Contains(got, "[-p] ["+payload+"]") || !strings.Contains(got, "[-b] ["+payload+"]") {
 		t.Errorf("rados did not get the payload as one argument:\n%s", got)

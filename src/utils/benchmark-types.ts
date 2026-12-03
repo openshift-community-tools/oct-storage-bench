@@ -259,7 +259,38 @@ export interface BenchmarkStatusResponse {
   progress?: string;
   result?: BenchmarkResult;
   error?: string;
+  /** A cleanup problem, for example a test pool Rook could not delete. */
+  warning?: string;
   logs?: string;
+}
+
+/**
+ * The runner's free-space check for a planned run (GET /api/v1/capacity). The
+ * runner refuses to start a run that isn't ok.
+ */
+export interface CapacityVerdict {
+  /** False for FIO on storage that isn't Ceph: not checked. */
+  cephBacked: boolean;
+  ok: boolean;
+  reason?: string;
+  /** Qualifies an ok verdict, for example when Ceph's ratios were assumed. */
+  note?: string;
+  pool?: string;
+  /** Bytes the run may write before the fullest OSD reaches the nearfull ratio. */
+  safeBytes: number;
+  /** The most this run writes. */
+  writeBytes: number;
+  nearfullRatio?: number;
+  fullRatio?: number;
+  health?: string;
+}
+
+/** Bytes as "9.5 GiB", "1.2 TiB" or "512 MiB". */
+export function formatBytes(bytes: number): string {
+  const gib = 1024 ** 3;
+  if (bytes >= 1024 * gib) return `${(bytes / (1024 * gib)).toFixed(1)} TiB`;
+  if (bytes >= gib) return `${(bytes / gib).toFixed(1)} GiB`;
+  return `${Math.floor(bytes / 1024 ** 2)} MiB`;
 }
 
 /** Response from the active benchmark check endpoint */
