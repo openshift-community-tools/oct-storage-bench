@@ -24,6 +24,11 @@ export type BenchmarkStatus = 'pending' | 'running' | 'completed' | 'failed' | '
 export interface OdfStatusResponse {
   available: boolean;
   message: string;
+  /**
+   * False while the runner has no access to the Ceph namespace yet: the first RADOS
+   * run grants it with the permissions of the user who starts it, and message says so.
+   */
+  accessGranted?: boolean;
 }
 
 /* ------------------------------------------------------------------ */

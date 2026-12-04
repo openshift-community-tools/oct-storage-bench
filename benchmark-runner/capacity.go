@@ -369,23 +369,17 @@ func (c *cephCapacity) verdict() capacityVerdict {
 	return v
 }
 
-// radosVerdict checks a RADOS run on poolName. ownPool says the pool is a Storage
-// Bench test pool (a CephBlockPool with the managed label), which may be reused.
-// WriteBytes is the write limit: the most the write test writes (radosMaxWrite, or
-// the safe amount when that is smaller).
-func radosVerdict(c *cephCapacity, poolName string, ownPool bool) capacityVerdict {
+// radosVerdict checks Ceph's health and free space for a RADOS run on poolName. The
+// pool name itself is checked separately (poolStatusOf): before a run, only once the
+// runner may read the CephBlockPools. WriteBytes is the write limit: the most the
+// write test writes (radosMaxWrite, or the safe amount when that is smaller).
+func radosVerdict(c *cephCapacity, poolName string) capacityVerdict {
 	v := c.verdict()
 	v.Pool = poolName
 	v.SafeBytes = c.safeBytes(c.minAvailRaw(), radosReplicas)
 	v.WriteBytes = min(radosMaxWrite, v.SafeBytes)
 	if refused, ok := c.refuseUnhealthy(v); ok {
 		return refused
-	}
-	if _, exists := c.Pools[poolName]; exists && !ownPool {
-		// Rook would adopt the existing Ceph pool and set the test pool's PG count
-		// and quota on it.
-		v.Reason = fmt.Sprintf("A Ceph pool named %s already exists, and it isn't a Storage Bench test pool. Use another test pool name.", poolName)
-		return v
 	}
 	if v.WriteBytes < minRadosWrite {
 		v.Reason = fmt.Sprintf("Ceph can take only %s more before its fullest OSD reaches %s; a RADOS benchmark needs at least %s. Free up space or add capacity first.",
@@ -465,17 +459,62 @@ func cannotCheck(namespace string, err error) string {
 	return fmt.Sprintf("Could not check Ceph's free space, so the benchmark did not start: reading the Ceph mgr metrics at %s failed: %v", cephMetricsURL(namespace), err)
 }
 
-// checkRadosCapacity is the pre-flight check for a RADOS run on poolName.
+// noODF is the answer for RADOS on a cluster without ODF.
+const noODF = "ODF is not detected on this cluster; RADOS needs ODF."
+
+// radosUnavailable is the verdict for a RADOS run when there is no Ceph cluster in the
+// Ceph namespace (as GET /api/v1/odf-status tells), and whether that is so. Not Ceph
+// backed: there is no Ceph to check.
+func radosUnavailable(ctx context.Context) (capacityVerdict, bool) {
+	clientset, dynClient, err := kubeClients()
+	if err != nil || odfStatus(ctx, clientset, dynClient, envOrDefault("CEPH_NAMESPACE", "openshift-storage")).Available {
+		return capacityVerdict{}, false
+	}
+	return capacityVerdict{Reason: noODF}, true
+}
+
+// checkRadosCapacity is the check the page shows before a RADOS run on poolName: ODF,
+// Ceph's free space, then the pool name as far as the runner can tell now. A run
+// checks the name again after the access check (handleStartRadosBench), so only a
+// foreign CephBlockPool refuses here; a pool that may be the previous run's, or one
+// whose CephBlockPool the runner can't read yet, gets a note.
 func checkRadosCapacity(ctx context.Context, poolName string) capacityVerdict {
+	if v, unavailable := radosUnavailable(ctx); unavailable {
+		return v
+	}
+	v, c := checkRadosFreeSpace(ctx, poolName)
+	if !v.OK {
+		return v
+	}
+	note := ""
+	switch status, err := poolStatusOf(ctx, c, poolName); status {
+	case poolForeign:
+		v.OK, v.Reason = false, foreignPool(poolName)
+	case poolLingering:
+		note = fmt.Sprintf("Ceph still lists a pool named %s, but there is no CephBlockPool of that name: most likely a test pool that was just deleted (Ceph's figures lag a little). The run waits up to %s for it to go.",
+			poolName, poolUnlistWait)
+	case poolUnknown:
+		note = fmt.Sprintf("Ceph lists a pool named %s, and Storage Bench can't tell yet whether it is one of its kept test pools (%v). The run checks that again, with access to the Ceph namespace, before it creates anything.",
+			poolName, err)
+	}
+	if note != "" {
+		v.Note = strings.TrimSpace(v.Note + " " + note)
+	}
+	return v
+}
+
+// checkRadosFreeSpace is Ceph's health and free space for a RADOS run on poolName, and
+// the Ceph metrics it read (nil when refused before reading them).
+func checkRadosFreeSpace(ctx context.Context, poolName string) (capacityVerdict, *cephCapacity) {
 	if err := checkRadosPoolName(poolName); err != nil {
-		return capacityVerdict{CephBacked: true, Pool: poolName, Reason: err.Error()}
+		return capacityVerdict{CephBacked: true, Pool: poolName, Reason: err.Error()}, nil
 	}
 	cephNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
 	c, err := fetchCephCapacity(ctx, cephNS)
 	if err != nil {
-		return capacityVerdict{CephBacked: true, Pool: poolName, Reason: cannotCheck(cephNS, err)}
+		return capacityVerdict{CephBacked: true, Pool: poolName, Reason: cannotCheck(cephNS, err)}, nil
 	}
-	return radosVerdict(c, poolName, isManagedPool(ctx, poolName))
+	return radosVerdict(c, poolName), c
 }
 
 // checkFioCapacity is the pre-flight check for a FIO run. Only Ceph StorageClasses

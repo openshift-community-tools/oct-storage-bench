@@ -102,11 +102,26 @@ const StorageBenchPage: FC = () => {
   const [odfStatus, setOdfStatus] = useState<OdfStatusResponse | null>(null);
   const [odfLoading, setOdfLoading] = useState(true);
 
-  useEffect(() => {
+  const loadOdfStatus = useCallback(() => {
     getOdfStatus()
       .then(setOdfStatus)
       .catch(() => setOdfStatus({ available: false, message: 'Could not check ODF status.' }))
       .finally(() => setOdfLoading(false));
+  }, []);
+
+  useEffect(() => {
+    loadOdfStatus();
+  }, [loadOdfStatus]);
+
+  // After an accepted RADOS start: a failed read keeps the status the page has, so a
+  // passing error doesn't grey out RADOS while it runs.
+  const refreshOdfStatus = useCallback(() => {
+    getOdfStatus()
+      .then(setOdfStatus)
+      .catch((err) => {
+        // eslint-disable-next-line no-console
+        console.warn('[oct-storage-bench] Could not refresh the ODF status:', err);
+      });
   }, []);
 
   // Load persisted benchmark history from ConfigMap on mount
@@ -228,6 +243,14 @@ const StorageBenchPage: FC = () => {
                       onBenchmarkStarted={() => handleBenchmarkStarted('rados')}
                       onBenchmarkStopped={handleBenchmarkStopped}
                       disabled={radosDisabled}
+                      accessNote={
+                        odfStatus?.available && odfStatus.accessGranted === false
+                          ? odfStatus.message
+                          : undefined
+                      }
+                      // An accepted RADOS start has granted the runner access to the Ceph
+                      // namespace if it had none: read the status again then.
+                      onStartAccepted={odfStatus?.accessGranted === false ? refreshOdfStatus : undefined}
                     />
                   </BenchTile>
 

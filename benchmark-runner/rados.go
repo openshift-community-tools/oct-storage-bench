@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openshift-community-tools/oct-storefront/backend-security-kit/auth"
+
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,6 +34,9 @@ type RadosBenchRequest struct {
 	// writeLimit is the most the write test may write (bytes), from the free-space
 	// check: the object limit and the test pool's quota.
 	writeLimit int64
+	// waitUnlisted: Ceph still lists a pool of this name that has no CephBlockPool
+	// (poolLingering), so the run first waits for it to go.
+	waitUnlisted bool
 }
 
 // RadosTestResult holds parsed rados bench output for one test mode.
@@ -119,13 +124,19 @@ func handleStartRadosBench(w http.ResponseWriter, r *http.Request) {
 
 	cephNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
 
+	// No ODF, no RADOS: say so, rather than fail on the Ceph metrics.
+	if v, unavailable := radosUnavailable(r.Context()); unavailable {
+		log.Printf("RADOS run refused: %s", v.Reason)
+		writeError(w, http.StatusConflict, v.Reason)
+		return
+	}
 	// Check Ceph's free space before creating anything.
 	if running, bt, _ := isAnyBenchmarkRunning(); running {
 		writeError(w, http.StatusConflict,
 			fmt.Sprintf("A %s benchmark is already running. Wait for it to complete before starting another.", bt))
 		return
 	}
-	verdict := checkRadosCapacity(r.Context(), req.PoolName)
+	verdict, ceph := checkRadosFreeSpace(r.Context(), req.PoolName)
 	if !verdict.OK {
 		log.Printf("RADOS run refused by the free-space check: %s", verdict.Reason)
 		writeError(w, http.StatusConflict, verdict.Reason)
@@ -133,6 +144,27 @@ func handleStartRadosBench(w http.ResponseWriter, r *http.Request) {
 	}
 	req.writeLimit = verdict.WriteBytes
 	log.Printf("RADOS pre-flight: %s can be written safely; write limit %s", humanBytes(verdict.SafeBytes), humanBytes(req.writeLimit))
+
+	// The runner needs its RADOS rules in the Ceph namespace; the first run grants them
+	// with the caller's permissions (access.go). After the free-space check, so a run
+	// that would be refused grants nothing, and before anything is created.
+	if err := ensureRadosAccess(r.Context(), cephNS, auth.UserToken(r.Context())); err != nil {
+		writeAccessError(w, err)
+		return
+	}
+	// The pool name, now that the runner may read the CephBlockPools. Ceph's metrics
+	// list a pool for a while after Rook deleted it, so a listed pool without a
+	// CephBlockPool is waited for by the run, not refused.
+	switch status, err := poolStatusOf(r.Context(), ceph, req.PoolName); status {
+	case poolForeign:
+		writeError(w, http.StatusConflict, foreignPool(req.PoolName))
+		return
+	case poolUnknown:
+		writeError(w, http.StatusConflict, unknownPool(req.PoolName, err))
+		return
+	case poolLingering:
+		req.waitUnlisted = true
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	id := fmt.Sprintf("rados-%d", time.Now().UnixMilli())
@@ -180,6 +212,18 @@ func runRadosBench(job *benchmarkJob, req RadosBenchRequest) {
 	}
 
 	cephNS := job.jobNamespace
+
+	// A pool of this name that Ceph still lists after it was deleted (the previous
+	// run's): wait for it to go before anything is created.
+	if req.waitUnlisted {
+		job.setProgress("Waiting for the previous test pool to finish deleting...")
+		if err := waitPoolUnlisted(ctx, req.PoolName); err != nil {
+			if !job.isCancelled() {
+				job.fail(err.Error())
+			}
+			return
+		}
+	}
 
 	// Always run RADOS bench Jobs in the Ceph namespace (openshift-storage).
 	// On Multus clusters the bench pod needs the same network annotation as
