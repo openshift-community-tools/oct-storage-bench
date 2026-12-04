@@ -124,5 +124,6 @@
   "The test pool was not removed": "The test pool was not removed",
   "{{safe}} can be written before the fullest OSD reaches its nearfull ratio. This run writes at most {{write}}.": "{{safe}} can be written before the fullest OSD reaches its nearfull ratio. This run writes at most {{write}}.",
   "Removing the test pool...": "Removing the test pool...",
-  "Starts with bench-. The pool is created for the run and deleted after it, unless kept.": "Starts with bench-. The pool is created for the run and deleted after it, unless kept."
+  "Starts with bench-. The pool is created for the run and deleted after it, unless kept.": "Starts with bench-. The pool is created for the run and deleted after it, unless kept.",
+  "Storage Bench needs access to the Ceph namespace": "Storage Bench needs access to the Ceph namespace"
 }

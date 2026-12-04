@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -38,44 +40,68 @@ var storageClusterGVR = schema.GroupVersionResource{
 	Resource: "storageclusters",
 }
 
+// odfStatusResponse is the answer of GET /api/v1/odf-status.
+type odfStatusResponse struct {
+	// Available says there is a Ceph cluster for RADOS in the Ceph namespace.
+	Available bool   `json:"available"`
+	Message   string `json:"message"`
+	// AccessGranted is false while the runner has no access to the Ceph namespace yet:
+	// the first RADOS run grants it (access.go), and Message says so.
+	AccessGranted bool `json:"accessGranted"`
+}
+
 // handleOdfStatus checks whether ODF/Ceph is available on the cluster.
-func handleOdfStatus(w http.ResponseWriter, _ *http.Request) {
-	ctx := context.Background()
+func handleOdfStatus(w http.ResponseWriter, r *http.Request) {
 	clientset, dynClient, err := kubeClients()
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"available": false,
-			"message":   "Cannot connect to cluster API.",
-		})
+		writeJSON(w, http.StatusOK, odfStatusResponse{Message: "Cannot connect to cluster API."})
 		return
 	}
+	writeJSON(w, http.StatusOK, odfStatus(r.Context(), clientset, dynClient, envOrDefault("CEPH_NAMESPACE", "openshift-storage")))
+}
 
-	cephNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
-
-	// Check for the rook-ceph-mon secret
-	_, err = clientset.CoreV1().Secrets(cephNS).Get(ctx, "rook-ceph-mon", metav1.GetOptions{})
+// odfStatus looks for a Ceph cluster in cephNS: the rook-ceph-mon secret, or a
+// StorageCluster. Both need the runner's RADOS access there, which the first RADOS run
+// grants. Before that (or when there is no such namespace: no ODF) the API server
+// refuses both reads, and a Ceph StorageClass of that cluster tells instead.
+func odfStatus(ctx context.Context, clientset kubernetes.Interface, dynClient dynamic.Interface, cephNS string) odfStatusResponse {
+	found := odfStatusResponse{Available: true, AccessGranted: true}
+	_, err := clientset.CoreV1().Secrets(cephNS).Get(ctx, "rook-ceph-mon", metav1.GetOptions{})
 	if err == nil {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"available": true,
-			"message":   "",
-		})
-		return
+		return found
 	}
-
-	// Fallback: check for StorageCluster CR
-	list, listErr := dynClient.Resource(storageClusterGVR).Namespace(cephNS).List(ctx, metav1.ListOptions{Limit: 1})
-	if listErr == nil && len(list.Items) > 0 {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"available": true,
-			"message":   "",
-		})
-		return
+	if !apierrors.IsForbidden(err) {
+		list, listErr := dynClient.Resource(storageClusterGVR).Namespace(cephNS).List(ctx, metav1.ListOptions{Limit: 1})
+		if listErr == nil && len(list.Items) > 0 {
+			return found
+		}
+	} else if hasCephStorageClass(ctx, clientset, cephNS) {
+		return odfStatusResponse{Available: true, Message: fmt.Sprintf("Storage Bench has no access to namespace %s yet. "+
+			"The first RADOS run grants it with the permissions of the user who starts it, so a cluster admin must start it. "+
+			"Or a cluster admin runs: %s", cephNS, grantCommand(cephNS))}
 	}
+	return odfStatusResponse{
+		AccessGranted: !apierrors.IsForbidden(err),
+		Message:       "ODF (OpenShift Data Foundation) is not detected on this cluster. RADOS benchmarks require an ODF/Ceph cluster.",
+	}
+}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"available": false,
-		"message":   "ODF (OpenShift Data Foundation) is not detected on this cluster. RADOS benchmarks require an ODF/Ceph cluster.",
-	})
+// hasCephStorageClass reports whether a Ceph RBD or CephFS StorageClass uses the Ceph
+// cluster in cephNS: its clusterID is that namespace (as ODF sets it), or its
+// provisioner is that cluster's CSI driver ("openshift-storage.rbd.csi.ceph.com"; the
+// clusterID can be a hash).
+func hasCephStorageClass(ctx context.Context, clientset kubernetes.Interface, cephNS string) bool {
+	list, err := clientset.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false
+	}
+	for i := range list.Items {
+		sc := &list.Items[i]
+		if _, ceph := cephPoolsOf(sc); ceph && (sc.Parameters["clusterID"] == cephNS || strings.HasPrefix(sc.Provisioner, cephNS+".")) {
+			return true
+		}
+	}
+	return false
 }
 
 // radosPoolPGs is the PG count of the temporary test pool (env RADOS_POOL_PGS). The
@@ -157,16 +183,90 @@ func poolBeingDeleted(poolName string) bool {
 	return err == nil && pool.GetDeletionTimestamp() != nil
 }
 
-// isManagedPool reports whether a CephBlockPool of this name exists with the
-// Storage Bench managed label: a test pool a run may reuse.
-func isManagedPool(ctx context.Context, poolName string) bool {
+// poolStatus is what the runner knows about a Ceph pool of the run's name.
+type poolStatus int
+
+const (
+	// poolAbsent: Ceph's metrics list no pool of that name.
+	poolAbsent poolStatus = iota
+	// poolOurs: a CephBlockPool with the Storage Bench managed label (a kept test
+	// pool), which a run reuses.
+	poolOurs
+	// poolForeign: a CephBlockPool of that name without the managed label: not ours.
+	// Rook would adopt it and set the test pool's PG count and quota on it.
+	poolForeign
+	// poolLingering: Ceph lists the pool but there is no CephBlockPool of that name.
+	// Most likely the pool of a run that just ended: the mgr metrics list a pool for a
+	// while after Rook deleted it. A run waits for it to go (waitPoolUnlisted).
+	poolLingering
+	// poolUnknown: Ceph lists the pool and its CephBlockPool can't be read (before the
+	// first RADOS run grants access, or an API error).
+	poolUnknown
+)
+
+// poolStatusOf tells what a pool of this name is, from the Ceph metrics c and its
+// CephBlockPool. The error says why the CephBlockPool couldn't be read (poolUnknown).
+func poolStatusOf(ctx context.Context, c *cephCapacity, poolName string) (poolStatus, error) {
+	if _, listed := c.Pools[poolName]; !listed {
+		return poolAbsent, nil
+	}
 	_, dynClient, err := kubeClients()
 	if err != nil {
-		return false
+		return poolUnknown, err
 	}
 	storageNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
 	pool, err := dynClient.Resource(cephBlockPoolGVR).Namespace(storageNS).Get(ctx, poolName, metav1.GetOptions{})
-	return err == nil && pool.GetLabels()["oct-storage-bench/managed"] == "true"
+	switch {
+	case err == nil && pool.GetLabels()["oct-storage-bench/managed"] == "true":
+		return poolOurs, nil
+	case err == nil:
+		return poolForeign, nil
+	case apierrors.IsNotFound(err):
+		return poolLingering, nil
+	}
+	return poolUnknown, err
+}
+
+// poolUnlistWait is how long a run waits for Ceph to stop listing a pool of its name
+// that has no CephBlockPool (poolLingering).
+var poolUnlistWait = time.Minute
+
+// waitPoolUnlisted waits until Ceph's metrics no longer list poolName. After
+// poolUnlistWait the pool is still there although no CephBlockPool has that name, so
+// it isn't a Storage Bench test pool: the error says so.
+func waitPoolUnlisted(ctx context.Context, poolName string) error {
+	cephNS := envOrDefault("CEPH_NAMESPACE", "openshift-storage")
+	deadline := time.Now().Add(poolUnlistWait)
+	for {
+		c, err := fetchCephCapacity(ctx, cephNS)
+		if err == nil {
+			if _, listed := c.Pools[poolName]; !listed {
+				log.Printf("Ceph no longer lists pool %s", poolName)
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return errors.New(cannotCheck(cephNS, err))
+			}
+			return fmt.Errorf("A Ceph pool named %s is still there after %s, and there is no CephBlockPool of that name, so it isn't a Storage Bench test pool (or Ceph is still removing it). Use another test pool name.",
+				poolName, poolUnlistWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+// foreignPool and unknownPool are the refusals for a run whose pool name is taken.
+func foreignPool(poolName string) string {
+	return fmt.Sprintf("A Ceph pool named %s already exists, and it isn't a Storage Bench test pool (its CephBlockPool has no Storage Bench label). Use another test pool name.", poolName)
+}
+
+func unknownPool(poolName string, err error) string {
+	return fmt.Sprintf("A Ceph pool named %s already exists, and Storage Bench can't tell whether it is one of its test pools: reading its CephBlockPool failed (%v). Use another test pool name.", poolName, err)
 }
 
 // waitForPoolReady polls the CephBlockPool until its phase is Ready. After 5 minutes
@@ -391,9 +491,20 @@ func deleteCephConfig(clientset kubernetes.Interface, cephNS string, uid types.U
 // ceph-bench-config ConfigMap left by older versions (it holds the Ceph admin
 // keyring) and a Secret left by a run that was interrupted by a restart. Only that
 // exact name is touched.
+//
+// Without access to the Ceph namespace (before the first RADOS run, or without ODF)
+// there is nothing of the runner's there: one line (which of the two, as ODF detection
+// tells before the grant), and nothing else to do.
 func deleteLeftoverCephConfig(ctx context.Context, clientset kubernetes.Interface, cephNS string) {
 	if err := clientset.CoreV1().ConfigMaps(cephNS).Delete(ctx, cephConfigName, metav1.DeleteOptions{}); err == nil {
 		log.Printf("deleted leftover %s ConfigMap in %s", cephConfigName, cephNS)
+	} else if apierrors.IsForbidden(err) {
+		if hasCephStorageClass(ctx, clientset, cephNS) {
+			log.Printf("no access to namespace %s yet (the first RADOS run grants it), so no leftover Ceph config to remove there", cephNS)
+		} else {
+			log.Printf("ODF not detected (no access to namespace %s and no Ceph StorageClass of it); RADOS is unavailable, and there is no leftover Ceph config to remove", cephNS)
+		}
+		return
 	} else if !apierrors.IsNotFound(err) {
 		log.Printf("could not delete leftover %s ConfigMap in %s: %v", cephConfigName, cephNS, err)
 	}

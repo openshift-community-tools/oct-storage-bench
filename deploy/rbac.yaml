@@ -76,12 +76,23 @@ subjects:
     name: benchmark-runner
     namespace: oct-storage-bench
 ---
-# RADOS bench Jobs run in openshift-storage so pods inherit Multus networking.
+# RADOS benchmarks, in the Ceph namespace only (CEPH_NAMESPACE, default
+# openshift-storage): RADOS bench Jobs run there so their pods get the Ceph network
+# (Multus). This ClusterRole is not bound cluster-wide, and the bundle has no
+# RoleBinding for it: openshift-storage exists only with ODF, and an object in a
+# missing namespace would make the whole install fail, also for FIO, which works on
+# any StorageClass. The first RADOS run creates the RoleBinding oct-storage-bench-rados
+# in the Ceph namespace with the permissions of the user who starts it (only someone
+# who may grant these rules there, such as a cluster admin, can), owned by the
+# Namespace oct-storage-bench so it is deleted with it. Or an admin runs (that binding
+# has no owner: delete it when removing Storage Bench):
+#   oc create rolebinding oct-storage-bench-rados -n openshift-storage \
+#     --clusterrole=oct-storage-bench-rados \
+#     --serviceaccount=oct-storage-bench:benchmark-runner
 apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
+kind: ClusterRole
 metadata:
   name: oct-storage-bench-rados
-  namespace: openshift-storage
   labels:
     app.kubernetes.io/part-of: oct-storage-bench
 rules:
@@ -127,19 +138,3 @@ rules:
   - apiGroups: ["ocs.openshift.io"]
     resources: ["storageclusters"]
     verbs: ["list"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: oct-storage-bench-rados
-  namespace: openshift-storage
-  labels:
-    app.kubernetes.io/part-of: oct-storage-bench
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: oct-storage-bench-rados
-subjects:
-  - kind: ServiceAccount
-    name: benchmark-runner
-    namespace: oct-storage-bench

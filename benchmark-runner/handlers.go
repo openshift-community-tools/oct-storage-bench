@@ -17,7 +17,9 @@ import (
 //     StorageClasses, which any user who picks storage in the console has;
 //   - a FIO run creates a PVC and a Job in the runner's namespace;
 //   - a RADOS run creates a CephBlockPool and a Job in the Ceph namespace (the Job
-//     mounts the Ceph admin keyring, which creating Jobs there already allows);
+//     mounts the Ceph admin keyring, which creating Jobs there already allows); the
+//     first one also grants the runner its RADOS rules there, with the caller's token,
+//     so the API server decides whether the caller may (access.go);
 //   - cancelling deletes the run's Job, in the namespace it runs in;
 //   - deleting a saved result updates the results ConfigMap.
 func apiRoutes() []auth.Route {

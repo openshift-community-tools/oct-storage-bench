@@ -7,7 +7,7 @@ A storage benchmarking tool for the OpenShift Console. Benchmark storage perform
 ## Features
 
 - **RADOS Bench** — Low-level Ceph RADOS object store benchmark (write, sequential read, random read) with automatic test pool creation and cleanup. Multus-aware: detects the Ceph OSD network and annotates benchmark pods so they can reach OSDs on Multus subnets.
-- **FIO Bench** — Flexible I/O tester for PVC-backed block storage. Supports 6 workload profiles (random read/write/mixed, sequential read/write/mixed) with configurable I/O depth, jobs, and duration. Benchmarks **any** StorageClass, Ceph or not (Storage Bench itself needs ODF installed, see [Requirements](#requirements)).
+- **FIO Bench** — Flexible I/O tester for PVC-backed block storage. Supports 6 workload profiles (random read/write/mixed, sequential read/write/mixed) with configurable I/O depth, jobs, and duration. Benchmarks **any** StorageClass, Ceph or not, also on clusters without ODF.
 - **ODF Detection** — Automatically detects whether ODF has a Ceph cluster; disables RADOS if not.
 - **Free-space check** — Before a RADOS run, or a FIO run on Ceph storage, the runner checks Ceph's free space and refuses to start while any OSD or pool is nearfull, backfillfull or full, or when the run could push the fullest OSD past Ceph's nearfull ratio. The page shows the free space and the reason before you start.
 - **Live Output** — Real-time terminal view of benchmark console output while running (poll-based, every 4s).
@@ -49,7 +49,7 @@ A storage benchmarking tool for the OpenShift Console. Benchmark storage perform
 | Plugin ID | `oct-storage-bench` |
 | Route | `/community-tools/storage/bench` |
 | Namespace | `oct-storage-bench` |
-| Version | `0.2.1` |
+| Version | `0.2.2` |
 | Proxy alias | `benchmark-runner` |
 
 ## Image tags
@@ -57,10 +57,10 @@ A storage benchmarking tool for the OpenShift Console. Benchmark storage perform
 Image tags follow the `<semver>-ocp<major.minor>` convention:
 
 ```
-quay.io/openshift-community-tools/oct-storage-bench:0.2.1-ocp4.22
-quay.io/openshift-community-tools/oct-storage-bench:0.2.1-ocp4.21
-quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.1-ocp4.22
-quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.1-ocp4.21
+quay.io/openshift-community-tools/oct-storage-bench:0.2.2-ocp4.22
+quay.io/openshift-community-tools/oct-storage-bench:0.2.2-ocp4.21
+quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.2-ocp4.22
+quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.2-ocp4.21
 ```
 
 ## Quick start
@@ -73,7 +73,7 @@ quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.1-ocp4.21
 4. Reload the console when prompted.
 5. Open **Community Tools** → **Storage** → **Storage Bench**.
 
-ODF must be installed first (see [Requirements](#requirements)): the storefront refuses to add Storage Bench on a cluster without the `openshift-storage` namespace.
+Storage Bench installs on any cluster: FIO needs nothing else. RADOS needs ODF, and its first run grants Storage Bench access to the `openshift-storage` namespace, so a cluster admin starts it (see [RADOS access](#rados-access)).
 
 Storage Bench 0.2.1 and later need storefront 1.7.0 or later. They reach the storefront through its catalog, without a storefront update: each release publishes its own install bundle (see [Releases](#releases)).
 
@@ -107,10 +107,44 @@ The runner checks every request with the signed-in user's own permissions:
 
 Cluster admins can do all of this. To let others run FIO benchmarks, for example: `oc adm policy add-role-to-user edit <user> -n oct-storage-bench`.
 
+The first RADOS run also grants Storage Bench itself access to `openshift-storage` with the permissions of the user who starts it, so a cluster admin must start it (see below).
+
+### RADOS access
+
+Storage Bench's RADOS permissions apply only in the Ceph namespace (`openshift-storage`), which exists only with ODF. So the install doesn't grant them: it has them as the ClusterRole `oct-storage-bench-rados`, bound nowhere, and nothing in `openshift-storage`. That is what lets Storage Bench install on clusters without ODF.
+
+- **Before each RADOS run** (after the free-space check, before anything is created), the runner asks the API server whether it holds every rule of that ClusterRole in `openshift-storage`.
+- **The first run grants it.** If a rule is missing, the runner creates the RoleBinding `oct-storage-bench-rados` in `openshift-storage` (label `app.kubernetes.io/managed-by=oct-storage-bench`), which binds the ClusterRole to its ServiceAccount, using the token of the user who started the run. The binding is owned by the namespace `oct-storage-bench`, so Kubernetes deletes it when that namespace is deleted. The API server allows that only for someone who may create RoleBindings there and holds those permissions (or may bind the ClusterRole), such as a cluster admin, so nobody gains access through Storage Bench. Until then the RADOS panel says that the first run grants access.
+- **Anyone else** gets a message with the API server's reason and the command for a cluster admin to run instead:
+
+  ```bash
+  oc create rolebinding oct-storage-bench-rados -n openshift-storage \
+    --clusterrole=oct-storage-bench-rados --serviceaccount=oct-storage-bench:benchmark-runner
+  ```
+
+- **A RoleBinding of that name that refers to another role or subject** stops the run, with the commands to replace it. If the binding is right but a rule is still missing, the ClusterRole is out of date: update Storage Bench.
+- **Upgrading from 0.2.1 or earlier:** those versions installed a Role and RoleBinding `oct-storage-bench-rados` in `openshift-storage`. The storefront never deletes objects a new release drops, so they stay; they grant the same rules, and RADOS keeps working without a new grant. To move to the ClusterRole (optional), remove them when no RADOS run is in progress; the next RADOS run by a cluster admin grants access again:
+
+  ```bash
+  oc delete rolebinding,role oct-storage-bench-rados -n openshift-storage --ignore-not-found
+  ```
+
+- **Removing Storage Bench:** deleting the RoleBinding is part of uninstalling. It reads the Ceph admin keyring, and it is bound to the ServiceAccount by name: whoever can create a namespace `oct-storage-bench` and a ServiceAccount `benchmark-runner` in it later would get that access (as long as the ClusterRole exists). The binding the first RADOS run creates goes away with the namespace `oct-storage-bench` (owner reference). A binding created with the command above, by 0.2.1 or earlier, or by a user who couldn't read that namespace (the runner logs it) has no owner, so delete it yourself:
+
+  ```bash
+  oc delete rolebinding oct-storage-bench-rados -n openshift-storage --ignore-not-found
+  ```
+
+  Deleting the namespace with `--cascade=orphan` also leaves the binding without its owner: delete it by hand then too.
+
+With another Ceph namespace (`CEPH_NAMESPACE`), all of this happens there.
+
 ## RADOS Bench details
 
+- Without ODF, a RADOS run is refused with "ODF is not detected on this cluster; RADOS needs ODF" (the RADOS tile is disabled then too).
 - Checks Ceph's free space first (see below); a refused run creates nothing.
-- Creates a **CephBlockPool** CR (`bench-test` by default; names start with `bench-`, and a name that is already a Ceph pool is refused unless it is a kept Storage Bench pool; 3 replicas) with 32 PGs (autoscaler off for this pool, so the benchmark spreads over the OSDs instead of the 1 PG the autoscaler starts a new pool with) and a quota (`max_bytes`) of the run's write limit.
+- The first run grants Storage Bench access to `openshift-storage` (see [RADOS access](#rados-access)).
+- Creates a **CephBlockPool** CR (`bench-test` by default; names start with `bench-`, and a name that is already a Ceph pool is refused unless it is a kept Storage Bench pool; 3 replicas). Right after a run, Ceph's figures still list the pool it deleted for a little while: the next run then shows "Waiting for the previous test pool to finish deleting..." (up to a minute) before it starts. The pool gets 32 PGs (autoscaler off for this pool, so the benchmark spreads over the OSDs instead of the 1 PG the autoscaler starts a new pool with) and a quota (`max_bytes`) of the run's write limit.
 - Waits for the pool to be Ready (up to 5 min); the run fails if it isn't.
 - Uses the **Ceph v20 toolbox image** (`quay.io/ceph/ceph:v20`).
 - Authenticates via `rook-ceph-admin-keyring` or `rook-ceph-client.admin` secret.
@@ -183,8 +217,8 @@ yarn lint
 ## Requirements
 
 - OpenShift 4.21+ (PatternFly 6)
-- **ODF installed, for FIO too.** The install includes a Role and RoleBinding in the `openshift-storage` namespace (for RADOS), so the storefront refuses to add Storage Bench on a cluster without that namespace, and a manual `oc apply` fails on those objects. FIO itself benchmarks any StorageClass, but Storage Bench can't be installed without ODF yet. Moving the RADOS permissions out of the base install, so FIO works without ODF, is a known follow-up.
-- The benchmark runner's own RBAC (`deploy/rbac.yaml`) is limited to the `oct-storage-bench` and `openshift-storage` namespaces, plus listing StorageClasses; it reads only the named Rook secrets it needs
+- For RADOS only: ODF (OpenShift Data Foundation) with its Ceph cluster. FIO benchmarks any StorageClass and needs no ODF.
+- The benchmark runner's own RBAC (`deploy/rbac.yaml`) is limited to the `oct-storage-bench` namespace, plus listing StorageClasses. Its RADOS permissions apply only in `openshift-storage`, once the first RADOS run has granted them (see [RADOS access](#rados-access)), and it reads only the named Rook secrets it needs.
 
 ## Releases
 

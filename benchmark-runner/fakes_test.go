@@ -8,14 +8,19 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -34,6 +39,7 @@ import (
 const (
 	testBenchNS = "oct-storage-bench"
 	testCephNS  = "openshift-storage"
+	testCephSC  = "ocs-storagecluster-ceph-rbd"
 )
 
 // jobOutcome is what the fake cluster does with a benchmark Job.
@@ -61,13 +67,27 @@ const (
 
 // fakeCluster is an ODF cluster as the runner sees it: the Rook secrets and
 // ConfigMaps in openshift-storage, a StorageClass, and Jobs that finish as told.
+//
+// Its RBAC in openshift-storage is like the API server's: the runner's calls there
+// (and its SelfSubjectAccessReviews) are allowed only by a RoleBinding there that
+// grants them to its ServiceAccount. It starts with ClusterRole
+// oct-storage-bench-rados from deploy/rbac.yaml and the RoleBinding the first RADOS
+// run creates (radosGranted); removeRadosAccess, useOldRole and removeODF change that.
 type fakeCluster struct {
 	cs  *fake.Clientset
 	dyn *dynamicfake.FakeDynamicClient
 
 	mu   sync.Mutex
 	logs map[string]string // pod name -> its log
+	// callerCalls are the calls made with a caller's token ("<token> <verb> <resource>").
+	callerCalls []string
+	// beforeCallerCall, when set, runs before each call made with a caller's token;
+	// an error it returns is the API server's answer.
+	beforeCallerCall func(verb, resource string) error
 }
+
+// testBenchNSUID is the UID of the runner's Namespace in the fake.
+const testBenchNSUID = "uid-of-namespace-oct-storage-bench"
 
 func newFakeCluster(t *testing.T, outcome jobOutcome) *fakeCluster {
 	t.Helper()
@@ -86,6 +106,9 @@ func newFakeCluster(t *testing.T, outcome jobOutcome) *fakeCluster {
 			Annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": "openshift-storage/public-net"}}},
 		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "fast",
 			Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}}, Provisioner: "example.com/csi"},
+		// ODF's RBD StorageClass: how ODF shows before the first RADOS run.
+		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: testCephSC}, Provisioner: "openshift-storage.rbd.csi.ceph.com",
+			Parameters: map[string]string{"clusterID": testCephNS, "pool": "odf-storagecluster-cephblockpool"}},
 	)
 	cs.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		job := a.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
@@ -125,7 +148,197 @@ func newFakeCluster(t *testing.T, outcome jobOutcome) *fakeCluster {
 		return false, nil, nil
 	})
 	fc.cs, fc.dyn = cs, dyn
+
+	rados := loadRBAC(t).clusterRoles[radosRoleName]
+	if len(rados) == 0 {
+		t.Fatalf("deploy/rbac.yaml has no ClusterRole %s", radosRoleName)
+	}
+	for _, o := range []runtime.Object{
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testBenchNS, UID: testBenchNSUID}},
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: radosRoleName}, Rules: rados},
+		radosGranted(),
+	} {
+		if err := cs.Tracker().Add(o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The API server refuses the runner's calls in openshift-storage that its RBAC
+	// there doesn't allow.
+	enforce := func(a k8stesting.Action) (bool, runtime.Object, error) {
+		verb, group, resource, ns, name := describe(a)
+		if ns != testCephNS || fc.runnerMay(verb, group, resource, ns, name) {
+			return false, nil, nil
+		}
+		return true, nil, apierrors.NewForbidden(a.GetResource().GroupResource(), name,
+			fmt.Errorf("User \"system:serviceaccount:%s:%s\" cannot %s resource %q in the namespace %q", testBenchNS, runnerSA, verb, resource, ns))
+	}
+	cs.PrependReactor("*", "*", enforce)
+	dyn.PrependReactor("*", "*", enforce)
+	cs.PrependReactor("create", "selfsubjectaccessreviews", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		review := a.(k8stesting.CreateAction).GetObject().(*authorizationv1.SelfSubjectAccessReview).DeepCopy()
+		ra := review.Spec.ResourceAttributes
+		resource := ra.Resource
+		if ra.Subresource != "" {
+			resource += "/" + ra.Subresource
+		}
+		review.Status.Allowed = fc.runnerMay(ra.Verb, ra.Group, resource, ra.Namespace, ra.Name)
+		return true, review, nil
+	})
 	return fc
+}
+
+// radosGranted is the RoleBinding the first RADOS run creates.
+func radosGranted() *rbacv1.RoleBinding {
+	return &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: radosBindingName, Namespace: testCephNS},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: radosRoleName},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: runnerSA, Namespace: testBenchNS}},
+	}
+}
+
+var (
+	rolesGVR        = rbacv1.SchemeGroupVersion.WithResource("roles")
+	clusterRolesGVR = rbacv1.SchemeGroupVersion.WithResource("clusterroles")
+	roleBindingsGVR = rbacv1.SchemeGroupVersion.WithResource("rolebindings")
+)
+
+// runnerMay answers for the fake API server whether the runner's ServiceAccount may
+// make a call, from the RoleBindings and roles in the store. Only openshift-storage is
+// checked here; rbac_test.go checks every call against deploy/rbac.yaml.
+func (fc *fakeCluster) runnerMay(verb, group, resource, ns, name string) bool {
+	if ns != testCephNS {
+		return true
+	}
+	tracker := fc.cs.Tracker()
+	list, err := tracker.List(roleBindingsGVR, rbacv1.SchemeGroupVersion.WithKind("RoleBinding"), ns)
+	if err != nil {
+		return false
+	}
+	for _, rb := range list.(*rbacv1.RoleBindingList).Items {
+		if !bindsRunner(rb.Subjects) {
+			continue
+		}
+		var rules []rbacv1.PolicyRule
+		switch rb.RoleRef.Kind {
+		case "ClusterRole":
+			if o, err := tracker.Get(clusterRolesGVR, "", rb.RoleRef.Name); err == nil {
+				rules = o.(*rbacv1.ClusterRole).Rules
+			}
+		case "Role":
+			if o, err := tracker.Get(rolesGVR, ns, rb.RoleRef.Name); err == nil {
+				rules = o.(*rbacv1.Role).Rules
+			}
+		}
+		if rulesAllow(rules, verb, group, resource, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// removeRadosAccess makes a fresh install: the ClusterRole is there, not bound.
+func (fc *fakeCluster) removeRadosAccess(t *testing.T) {
+	t.Helper()
+	if err := fc.cs.Tracker().Delete(roleBindingsGVR, testCephNS, radosBindingName); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// useOldRole makes a cluster upgraded from 0.2.1: its Role and RoleBinding
+// oct-storage-bench-rados in openshift-storage stay behind (the storefront never
+// deletes objects a new bundle drops), and nothing else grants the RADOS rules.
+func (fc *fakeCluster) useOldRole(t *testing.T) {
+	t.Helper()
+	fc.removeRadosAccess(t)
+	o, err := fc.cs.Tracker().Get(clusterRolesGVR, "", radosRoleName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range []runtime.Object{
+		&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: radosRoleName, Namespace: testCephNS}, Rules: o.(*rbacv1.ClusterRole).Rules},
+		&rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: radosBindingName, Namespace: testCephNS},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: radosRoleName},
+			Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: runnerSA, Namespace: testBenchNS}},
+		},
+	} {
+		if err := fc.cs.Tracker().Add(obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// removeODF makes a cluster without ODF: no openshift-storage namespace (nothing in
+// it, so nothing grants the runner anything there), no Ceph mgr metrics Service, and
+// only StorageClasses that aren't Ceph. Call it after useCluster.
+func (fc *fakeCluster) removeODF(t *testing.T) {
+	t.Helper()
+	tracker := fc.cs.Tracker()
+	fc.removeCephStorageClass(t)
+	for gvr, kind := range map[schema.GroupVersionResource]string{
+		kindGVR["secret"]:    "Secret",
+		kindGVR["configmap"]: "ConfigMap",
+		roleBindingsGVR:      "RoleBinding",
+		corev1.SchemeGroupVersion.WithResource("pods"): "Pod",
+	} {
+		list, err := tracker.List(gvr, gvr.GroupVersion().WithKind(kind), testCephNS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		objs, err := meta.ExtractList(list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range objs {
+			if err := tracker.Delete(gvr, testCephNS, o.(metav1.Object).GetName()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	testEnv.Lock()
+	testEnv.capMissingNS = testCephNS
+	testEnv.Unlock()
+}
+
+// removeCephStorageClass removes ODF's StorageClass.
+func (fc *fakeCluster) removeCephStorageClass(t *testing.T) {
+	t.Helper()
+	if err := fc.cs.Tracker().Delete(storagev1.SchemeGroupVersion.WithResource("storageclasses"), "", testCephSC); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// callerClient is the client the runner gets for a caller's token: the same store,
+// with the API server's answers for that user. "admin" may do anything (a cluster
+// admin may create any RoleBinding); "binder" may create and read RoleBindings but not
+// read Namespaces; anyone else may do neither.
+func (fc *fakeCluster) callerClient(token string) kubernetes.Interface {
+	c := &fake.Clientset{}
+	c.AddReactor("*", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		fc.mu.Lock()
+		fc.callerCalls = append(fc.callerCalls, token+" "+a.GetVerb()+" "+a.GetResource().Resource)
+		before := fc.beforeCallerCall
+		fc.mu.Unlock()
+		if before != nil {
+			if err := before(a.GetVerb(), a.GetResource().Resource); err != nil {
+				return true, nil, err
+			}
+		}
+		if token != "admin" && (token != "binder" || a.GetResource().Resource != "rolebindings") {
+			return true, nil, apierrors.NewForbidden(a.GetResource().GroupResource(), "",
+				fmt.Errorf("User %q cannot %s resource %q in the namespace %q", token, a.GetVerb(), a.GetResource().Resource, a.GetNamespace()))
+		}
+		return false, nil, nil
+	})
+	c.AddReactor("*", "*", k8stesting.ObjectReaction(fc.cs.Tracker()))
+	return c
+}
+
+// calls returns the calls made with a caller's token.
+func (fc *fakeCluster) calls() []string {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	return slices.Clone(fc.callerCalls)
 }
 
 // fakeFioLogs is what fioScript prints for the workloads in its command (arguments
@@ -288,6 +501,8 @@ var testEnv struct {
 	capNS    string // the Ceph namespace of the last metrics read
 	// capMissingNS has no metrics Service: reading its metrics is "no such host".
 	capMissingNS string
+	// capHook, when set, answers the metrics reads instead (called with testEnv held).
+	capHook func(namespace string) (*cephCapacity, error)
 }
 
 // healthyCeph is a cluster with plenty of room: 30 TB raw, 10 TB of it free for
@@ -330,12 +545,25 @@ func TestMain(m *testing.M) {
 		testEnv.Lock()
 		defer testEnv.Unlock()
 		testEnv.capNS = namespace
+		if testEnv.capHook != nil {
+			return testEnv.capHook(namespace)
+		}
 		if namespace == testEnv.capMissingNS {
 			return nil, &net.DNSError{Err: "no such host", Name: "rook-ceph-mgr." + namespace + ".svc", IsNotFound: true}
 		}
 		return testEnv.capacity, testEnv.capErr
 	}
 	poolDeleteWait = 20 * time.Millisecond
+	poolUnlistWait = 50 * time.Millisecond
+	grantPoll = time.Millisecond
+	callerClients = func(token string) (kubernetes.Interface, error) {
+		testEnv.Lock()
+		defer testEnv.Unlock()
+		if testEnv.fc == nil {
+			return nil, errors.New("no fake cluster")
+		}
+		return testEnv.fc.callerClient(token), nil
+	}
 	os.Setenv("NAMESPACE", testBenchNS)
 	os.Setenv("CEPH_NAMESPACE", testCephNS)
 	os.Exit(m.Run())
@@ -346,7 +574,7 @@ func useCluster(t *testing.T, fc *fakeCluster) {
 	t.Helper()
 	testEnv.Lock()
 	testEnv.fc, testEnv.timeout = fc, 0
-	testEnv.capacity, testEnv.capErr, testEnv.capMissingNS = healthyCeph(), nil, ""
+	testEnv.capacity, testEnv.capErr, testEnv.capMissingNS, testEnv.capHook = healthyCeph(), nil, "", nil
 	testEnv.Unlock()
 	resetBenchmarks()
 	// A run's goroutine cleans up before it releases the lock; let it finish here

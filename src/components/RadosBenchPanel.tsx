@@ -45,6 +45,10 @@ interface RadosBenchPanelProps {
   onBenchmarkStarted: () => void;
   onBenchmarkStopped: () => void;
   disabled?: boolean;
+  /** Shown before a run: the first RADOS run grants the runner access to the Ceph namespace. */
+  accessNote?: string;
+  /** Called once the runner has accepted a run (the grant, if any, is done by then). */
+  onStartAccepted?: () => void;
 }
 
 const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
@@ -53,6 +57,8 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
   onBenchmarkStarted,
   onBenchmarkStopped,
   disabled,
+  accessNote,
+  onStartAccepted,
 }) => {
   const { t } = useTranslation('plugin__oct-storage-bench');
 
@@ -95,6 +101,7 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
       const { id } = await startRadosBench({ ...config, description: description || undefined });
       benchId = id;
       setRunningId(id);
+      onStartAccepted?.();
 
       const poll = async (): Promise<BenchmarkRun> => {
         const status = await getBenchmarkStatus(id);
@@ -164,7 +171,7 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
       setCancelError(null);
       onBenchmarkStopped();
     }
-  }, [config, description, onRunComplete, onBenchmarkStarted, onBenchmarkStopped, t]);
+  }, [config, description, onRunComplete, onBenchmarkStarted, onBenchmarkStopped, onStartAccepted, t]);
 
   const handleCancel = useCallback(async () => {
     if (!runningId) return;
@@ -339,6 +346,12 @@ const RadosBenchPanel: FC<RadosBenchPanelProps> = ({
             actionClose={<AlertActionCloseButton onClose={() => setWarning(null)} />}
           >
             {warning}
+          </Alert>
+        )}
+
+        {!running && !disabled && accessNote && (
+          <Alert variant="info" isInline isPlain title={t('Storage Bench needs access to the Ceph namespace')}>
+            {accessNote}
           </Alert>
         )}
 

@@ -17,8 +17,8 @@ This repository is an OCT extension. Build and release it as the guide says: **[
 | | Value |
 | --- | --- |
 | Plugin ID / ConsolePlugin / `package.json` `consolePlugin.name` | **`oct-storage-bench`** |
-| Image (plugin) | `quay.io/openshift-community-tools/oct-storage-bench:0.2.1-ocp4.22` (`<semver>-ocp<major.minor>`) |
-| Image (sidecar) | `quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.1-ocp4.22` |
+| Image (plugin) | `quay.io/openshift-community-tools/oct-storage-bench:0.2.2-ocp4.22` (`<semver>-ocp<major.minor>`) |
+| Image (sidecar) | `quay.io/openshift-community-tools/oct-storage-bench-runner:0.2.2-ocp4.22` |
 | i18n | `plugin__oct-storage-bench` |
 | Proxy | `/api/proxy/plugin/oct-storage-bench/benchmark-runner` |
 | CSS prefix | `sb-` |
@@ -27,9 +27,9 @@ This repository is an OCT extension. Build and release it as the guide says: **[
 
 Display name is **Storage Bench**.
 
-**Requires ODF, for FIO too.** `deploy/rbac.yaml`, and so the release bundle, includes the Role and RoleBinding `oct-storage-bench-rados` in `openshift-storage` (RADOS). The storefront refuses to install a bundle whose objects need a namespace that neither the bundle creates nor the cluster has, so Storage Bench can't be added on a cluster without ODF, even to run only FIO; a manual `oc apply` fails on those objects. The README lists it under Requirements. **Known follow-up:** move the RADOS RBAC out of the base bundle (for example an optional part applied only when `openshift-storage` exists), so FIO installs without ODF.
+**Installs without ODF.** `deploy/` (and so the release bundle) has no object outside `oct-storage-bench`: the storefront refuses a bundle whose objects need a namespace that neither the bundle creates nor the cluster has, and `openshift-storage` exists only with ODF. The RADOS rules are the ClusterRole `oct-storage-bench-rados`, which the bundle doesn't bind; the first RADOS run binds it in the Ceph namespace with the caller's token (see "RADOS access"). FIO works on any cluster. Up to 0.2.1 the bundle had a Role and RoleBinding in `openshift-storage`, so it needed ODF even for FIO; `TestBundleNeedsNoODF` keeps that from coming back.
 
-**Current version:** `0.2.1` (package.json / consolePlugin.version).
+**Current version:** `0.2.2` (package.json / consolePlugin.version).
 
 ## Architecture
 
@@ -52,9 +52,13 @@ Display name is **Storage Bench**.
 - **Runs Jobs in the `openshift-storage` namespace** so pods inherit the Ceph/Multus network.
 - **Multus detection:** `cephMultusAnnotation()` checks `rook-ceph-tools` pods first (simple `k8s.v1.cni.cncf.io/networks` string annotation), then falls back to OSD pods (JSON array with public + cluster networks). Only the public network is selected (contains `"public"` in the NAD name). The annotation is applied to the bench pod template so it can reach OSDs on the Multus subnet.
 - **Ceph v20 toolbox image:** `quay.io/ceph/ceph:v20` (env `RADOS_TOOLBOX_IMAGE`).
+- **ODF first:** without ODF (as "ODF detection" tells) a RADOS start gets a 409 "ODF is not detected on this cluster; RADOS needs ODF." before any other check, and `GET /api/v1/capacity?type=rados` answers `cephBacked: false, ok: false` with that reason (`radosUnavailable`).
 - **Free-space check first** (`capacity.go`, see "Free-space check" below): a refused run gets a 409 and creates nothing.
 - **Pool lifecycle:** create → wait for Ready (up to 5 min; the run fails if the pool isn't Ready, since it may not have its PG count and quota yet) → bench → delete the pool.
-  - Pool names must start with `bench-` (400 otherwise), and a name that is already a Ceph pool is refused (409) unless it is a CephBlockPool with the managed label: Rook adopts an existing Ceph pool of the CR's name and would set the test pool's PG count and quota on it.
+  - Pool names must start with `bench-` (400 otherwise). Rook adopts an existing Ceph pool of the CR's name and would set the test pool's PG count and quota on it, so a name Ceph's metrics list is checked against its CephBlockPool (`poolStatusOf`), after the access check (so the runner can read the CRs) and before anything is created. Order of a start: ODF, the one-run lock, free space (health and sizes), access check and grant, pool name, then the run.
+    - A CephBlockPool with the managed label is reused; one without it is refused (409, "isn't a Storage Bench test pool"); a CephBlockPool that can't be read is refused with the reason (409, "can't tell").
+    - Listed but **no CephBlockPool**: most likely the pool of the run that just ended, which the mgr metrics list for a while after Rook deleted it (back-to-back runs hit this). The run starts and first shows "Waiting for the previous test pool to finish deleting...", reading the metrics every poll for up to 60 s (`poolUnlistWait`). If the pool goes, it runs; if not, it fails as a pool that isn't Storage Bench's. Nothing is created before that.
+    - `GET /api/v1/capacity?type=rados` refuses only a foreign CephBlockPool; a listed pool without one, or one it can't read yet (before the grant), gets a `note` instead.
   - Creates a `CephBlockPool` CR (`bench-test` by default, configurable name; 3 replicas, failure domain host) with `parameters` `pg_autoscale_mode: off`, `pg_num: 32` (env `RADOS_POOL_PGS`, 1-1024) and `quotas.maxSize` = the run's write limit. The autoscaler starts a new pool at 1 PG, which put a whole benchmark on 3 OSDs and filled one of them (0.2.0). Older UIs send `pgCount`; it is ignored.
   - Labels the pool `oct-storage-bench/managed: true`; `cleanupTestPool` refuses to delete pools without that label.
   - Optional "Keep pool" checkbox skips cleanup.
@@ -79,7 +83,7 @@ Display name is **Storage Bench**.
 - **JSON results via FIO_RESULT markers:** FIO writes JSON to `/tmp/fio-<wl>.json` (via `--output-format=json --output=FILE`). After each workload, an `=== FIO_RESULT <workload> ===` marker is echoed, followed by `cat` of the JSON file. The parser locates these markers, extracts the JSON block, and parses throughput (KB/s → MB/s), IOPS, and latency percentiles (p50/p95/p99 from `clat_ns.percentile`). Mixed workloads weight latency by IOPS share.
 - Does **not** use `--status-interval` (corrupts JSON output file with intermediate dumps).
 - FIO image: `quay.io/cloud-bulldozer/fio:latest` (env `FIO_IMAGE`).
-- Benchmarks any StorageClass, Ceph or not. Installing Storage Bench still needs ODF (the `openshift-storage` namespace, for the RADOS Role; see the top of this file).
+- Benchmarks any StorageClass, Ceph or not, also on a cluster without ODF (no `openshift-storage`): FIO never touches the Ceph namespace, and the free-space check passes storage that isn't Ceph (`cephBacked: false`).
 
 ## Free-space check
 
@@ -94,7 +98,7 @@ Before a RADOS run, and a FIO run on a Ceph RBD or CephFS StorageClass, the star
 
 ## ODF detection
 
-On page load, the frontend calls `GET /api/v1/odf-status`. The sidecar checks for the `rook-ceph-mon` secret in `openshift-storage` or a `StorageCluster` CR. If ODF is not found, the RADOS tile is disabled with a message ("ODF not detected"). The install itself needs the `openshift-storage` namespace (see the top of this file), so this mainly catches ODF without a Ceph cluster yet.
+On page load, the frontend calls `GET /api/v1/odf-status` (`available`, `message`, `accessGranted`). The sidecar checks for the `rook-ceph-mon` secret in the Ceph namespace or a `StorageCluster` CR there. Both reads need the runner's RADOS access, which the first RADOS run grants; before that (and on a cluster without ODF) the API server refuses them, so the sidecar looks for a Ceph RBD or CephFS StorageClass of that Ceph cluster instead (`hasCephStorageClass`: its `clusterID` is the Ceph namespace, or its provisioner starts with `<ceph namespace>.`, since the clusterID can be a hash; it may list StorageClasses anyway). Found that way, the answer has `accessGranted: false` and a `message` saying the first RADOS run grants access, which the RADOS panel shows before a run; the page reads the status again once a RADOS start has been accepted (`onStartAccepted`), keeping the status it has when that read fails. If ODF is not found, the RADOS tile is disabled with a message ("ODF not detected"), a RADOS start is refused with a 409 saying so (see "RADOS Bench"), and the startup cleanup logs "ODF not detected; RADOS is unavailable".
 
 ## Benchmark Job commands
 
@@ -118,7 +122,7 @@ While a benchmark runs, the frontend shows a collapsible "Live Output" terminal 
   | --- | --- |
   | `GET` status, StorageClasses, capacity, active, logs, results | `list storageclasses` (any user who can pick storage in the console) |
   | `POST /api/v1/bench/fio` | `create persistentvolumeclaims` and `create jobs` in `oct-storage-bench` |
-  | `POST /api/v1/bench/rados` | `create cephblockpools` and `create jobs` in `openshift-storage` |
+  | `POST /api/v1/bench/rados` | `create cephblockpools` and `create jobs` in `openshift-storage`; the first run also creates the RoleBinding that grants the runner its RADOS rules there, with the caller's token (see "RADOS access"), so it needs a cluster admin |
   | `DELETE /api/v1/bench/{id}` | `delete jobs` in the namespace the run's Job is in |
   | `DELETE /api/v1/results/{id}` | `update` ConfigMap `sb-bench-results` in `oct-storage-bench` |
 
@@ -127,7 +131,7 @@ While a benchmark runs, the frontend shows a collapsible "Live Output" terminal 
 
 ## RBAC
 
-The sidecar's `benchmark-runner` ServiceAccount has only what the code uses (`deploy/rbac.yaml`; the test `TestEveryAPICallIsAllowedByRBAC` checks every API call the runner makes against it):
+The sidecar's `benchmark-runner` ServiceAccount has only what the code uses (`deploy/rbac.yaml`; the test `TestEveryAPICallIsAllowedByRBAC` checks every API call the runner makes with its own token against it, with the RADOS RoleBinding in place; the SelfSubjectAccessReviews of "RADOS access" are allowed for every account by Kubernetes' `system:basic-user`):
 
 - **ClusterRole** `oct-storage-bench`: `storageclasses` list.
 - **Role** `oct-storage-bench` in `oct-storage-bench` (FIO and results):
@@ -135,7 +139,7 @@ The sidecar's `benchmark-runner` ServiceAccount has only what the code uses (`de
   - `pods`: list; `pods/log`: get
   - `persistentvolumeclaims`: create, delete
   - `configmaps`: get, create, update (results)
-- **Role** `oct-storage-bench-rados` in `openshift-storage` (RADOS and ODF detection; this is why the install needs ODF):
+- **ClusterRole** `oct-storage-bench-rados`, **not bound in the bundle** (RADOS, ODF detection and the startup cleanup, in the Ceph namespace only, once the first RADOS run has bound it there with RoleBinding `oct-storage-bench-rados`; see "RADOS access"):
   - `batch/jobs`: get, create, delete
   - `pods`: list; `pods/log`: get
   - `secrets` get, by name only: `rook-ceph-mon`, `rook-ceph-admin-keyring`, `rook-ceph-client.admin`, `rook-ceph-config`
@@ -144,6 +148,27 @@ The sidecar's `benchmark-runner` ServiceAccount has only what the code uses (`de
   - `configmaps` delete by name `ceph-bench-config` (startup cleanup of the old ConfigMap)
   - `ceph.rook.io/cephblockpools`: get, create, delete
   - `ocs.openshift.io/storageclusters`: list
+
+## RADOS access
+
+The RADOS rules can't be bound in the bundle (see the top of this file), so the runner binds them itself at the first RADOS run, as OCT Bare Metal does for its image namespaces (`benchmark-runner/access.go`):
+
+- **When:** in `handleStartRadosBench`, after the free-space check (a refused run grants nothing) and before the pool-name check and anything created; nothing else checks or grants.
+- **Check:** one SelfSubjectAccessReview per rule of the ClusterRole (each verb, resource and name, `radosAccess`; `TestRadosAccessMatchesTheClusterRole` keeps the list and the ClusterRole the same) in the Ceph namespace, as the runner. Which binding grants them doesn't matter, so the Role and RoleBinding that 0.2.1 and earlier installed work too.
+- **Grant:** when a rule is missing, the runner creates RoleBinding `oct-storage-bench-rados` in the Ceph namespace (ClusterRole `oct-storage-bench-rados` to ServiceAccount `oct-storage-bench:benchmark-runner`, labels `app.kubernetes.io/part-of` and `app.kubernetes.io/managed-by: oct-storage-bench`) with the caller's token (`auth.UserToken`, a client with no fallback to the ServiceAccount). The API server allows it only for someone who may create RoleBindings there and holds the rules (or may `bind` the ClusterRole): a cluster admin. The runner's own RBAC needs nothing for this. A mutex makes check-and-grant one step.
+  - **Owner:** the binding has an ownerReference to the cluster-scoped Namespace `oct-storage-bench` (its UID, read with the caller's token; no `blockOwnerDeletion`), so the garbage collector deletes it with that namespace. Otherwise whoever recreates the namespace and ServiceAccount later would inherit read access to the Ceph admin keyring. When the API server answers Forbidden or NotFound for the Namespace, the binding is created without the owner and, once created, the runner logs that; any other failure to read it is a 502 and nothing is created.
+  - **Wait:** after a real create, and after AlreadyExists with a correct binding that grants nothing yet (another runner pod or an admin may have just created it), it checks again until the binding applies (up to 10 × 500 ms). A correct binding that grants some rules but not all gets no wait.
+- **Answers** (409 with the explanation; 502 when a review itself fails or the create fails for another reason than permissions; never 403, whose text the console replaces with its own):
+  - the caller can't grant: what is missing, the API server's reason (for example "attempting to grant RBAC permissions not currently held") and the `oc create rolebinding ...` command;
+  - a RoleBinding of that name with another roleRef or subject: the commands to replace it;
+  - the binding of 0.2.1 and earlier (roleRef Role) whose Role is missing or out of date: `oc delete rolebinding,role oct-storage-bench-rados -n <ceph ns> --ignore-not-found` when no RADOS run is in progress, then the next admin run grants;
+  - the right binding (read with the caller's token) while a rule is still missing (CephBlockPool create allowed, a later rule not, or still missing after the wait): ClusterRole out of date, update Storage Bench. A correct binding with extra subjects works, with a warning in the log;
+  - CephBlockPool create allowed but a later rule not, and the caller can't grant (so the binding wasn't read): the role behind the runner's binding is missing rules.
+- **Before the grant**, reads in the Ceph namespace are refused: ODF detection falls back to StorageClasses (see "ODF detection"), the startup cleanup logs one line and stops, and the page's capacity check, which can't read CephBlockPools yet, notes a listed pool name it can't attribute (`poolUnknown`) instead of refusing it; the run checks the name after the grant.
+- **Upgrade from 0.2.1:** its Role and RoleBinding stay (the storefront never deletes dropped objects); same name as the new binding, same rules. The README gives the optional cleanup.
+- **Uninstall:** the runtime RoleBinding goes with the namespace `oct-storage-bench` when it has its owner reference. Without one (made by hand, by 0.2.1, or by a caller who couldn't read the Namespace), deleting it is part of uninstalling; the README gives the command.
+- **Storefront security review:** it sees the unbound ClusterRole (rated as if cluster-wide, finding `rbac-unbound-clusterrole`) and declares the binding in `spec.security.privileged.runtimeCreates`, like Bare Metal.
+- Tests: `access_test.go` (grant with owner, grant without reading the Namespace, a failed Namespace read, refused grant with the API's reason, wrong binding, extra subjects, out-of-date ClusterRole, wait after create, a binding created by others meanwhile, concurrent first runs, a failed review, a failed create, the old Role, ODF detection from StorageClasses, FIO without ODF). The fake cluster enforces RBAC in `openshift-storage` from its RoleBindings and answers the runner's access reviews the same way.
 
 ## Results storage (History)
 
@@ -175,7 +200,7 @@ The sidecar's `benchmark-runner` ServiceAccount has only what the code uses (`de
 ## OpenShift and extension versions
 
 - Git: `main` tracks the newest supported minor (currently **4.22**). Optional `ocp-4.22`, `ocp-4.21`.
-- Images: `oct-storage-bench:0.2.1-ocp4.22` and `:0.2.1-ocp4.21`; runner `oct-storage-bench-runner` with same pair.
+- Images: `oct-storage-bench:0.2.2-ocp4.22` and `:0.2.2-ocp4.21`; runner `oct-storage-bench-runner` with same pair.
 - **Always publish both** OpenShift minor tags (same digest if bits match).
 - PatternFly 6 on 4.22; do not mix PF majors on one branch.
 
@@ -197,7 +222,7 @@ The runner is a second image in `deploy/deployment.yaml`, released with the plug
 
 | Image | Current version | Quay repo |
 | --- | --- | --- |
-| `oct-storage-bench-runner` | **0.2.1** | `quay.io/openshift-community-tools/oct-storage-bench-runner` |
+| `oct-storage-bench-runner` | **0.2.2** | `quay.io/openshift-community-tools/oct-storage-bench-runner` |
 
 **Ship a new runner image with the new `deploy/` manifests, in the same release.** The manifests after 0.1.2 (narrow RBAC, `authorization: UserToken` proxy, NetworkPolicy, probes) and the runner code that matches them only work together:
 
@@ -244,6 +269,7 @@ From 0.2.1 on, Storage Bench is a **module-owned release**: this repository publ
 - Sidecar proxy alias `benchmark-runner`
 - Results ConfigMap name `sb-bench-results`
 - Ceph config Secret name `ceph-bench-config` (the RBAC limits delete to this name)
+- ClusterRole and RoleBinding name `oct-storage-bench-rados` (clusters bind the ClusterRole at runtime under that name, and the runner checks the binding by name)
 - Sidecar port 8443 (HTTPS) / 8080 (health)
 - FIO_RESULT marker format `=== FIO_RESULT <workload> ===`
 

@@ -81,13 +81,13 @@ func TestRatiosMissingBeforeCeph20(t *testing.T) {
 	if c.RatiosKnown || c.Health != "HEALTH_OK" {
 		t.Fatalf("parsed %+v", c)
 	}
-	v := radosVerdict(c, "bench-test", false)
+	v := radosVerdict(c, "bench-test")
 	// (10e12 - 0.10 × 30e12) / 3
 	if !v.OK || v.SafeBytes != 2333333333333 || v.NearfullRatio != 0 || !strings.Contains(v.Note, "assumed the default margin") {
 		t.Errorf("verdict %+v", v)
 	}
 	c.Pools[".mgr"] = cephPool{RawPerByte: 3, AvailRaw: 0.1*30e12 + 3*5e8}
-	if v := radosVerdict(c, "bench-test", false); v.OK || !strings.Contains(v.Reason, "reaches Ceph's nearfull ratio") {
+	if v := radosVerdict(c, "bench-test"); v.OK || !strings.Contains(v.Reason, "reaches Ceph's nearfull ratio") {
 		t.Errorf("too tight: %+v", v)
 	}
 }
@@ -95,7 +95,7 @@ func TestRatiosMissingBeforeCeph20(t *testing.T) {
 func TestRadosVerdict(t *testing.T) {
 	// Nearfull and backfillfull OSDs: refused.
 	c, _ := parseCephMetrics(strings.NewReader(nearfullMetrics))
-	v := radosVerdict(c, "bench-test", false)
+	v := radosVerdict(c, "bench-test")
 	if v.OK || !strings.Contains(v.Reason, "OSD_BACKFILLFULL, OSD_NEARFULL") || !strings.Contains(v.Reason, "stops writes to every pool") {
 		t.Errorf("nearfull cluster: %+v", v)
 	}
@@ -103,13 +103,13 @@ func TestRadosVerdict(t *testing.T) {
 	// The same numbers without the health checks (they lag): the fullest OSD is
 	// already past nearfull, so nothing is safe to write.
 	c.FullChecks = nil
-	v = radosVerdict(c, "bench-test", false)
+	v = radosVerdict(c, "bench-test")
 	if v.OK || v.SafeBytes != 0 || !strings.Contains(v.Reason, "can take only 0 MiB more") || !strings.Contains(v.Reason, "nearfull ratio (75%)") {
 		t.Errorf("past nearfull: %+v", v)
 	}
 
 	// Plenty of room: the configured maximum.
-	v = radosVerdict(healthyCeph(), "bench-test", false)
+	v = radosVerdict(healthyCeph(), "bench-test")
 	// (10e12 raw - 0.1 × 30e12) / 3 replicas = 2.33e12 bytes safe.
 	if !v.OK || v.WriteBytes != 10<<30 || v.SafeBytes != 2333333333333 || v.Note != "" {
 		t.Errorf("healthy cluster: %+v", v)
@@ -118,56 +118,65 @@ func TestRadosVerdict(t *testing.T) {
 	// HEALTH_ERR: refused (Rook doesn't create or delete pools then).
 	errCeph := healthyCeph()
 	errCeph.Health = "HEALTH_ERR"
-	if v := radosVerdict(errCeph, "bench-test", false); v.OK || !strings.Contains(v.Reason, "HEALTH_ERR") {
+	if v := radosVerdict(errCeph, "bench-test"); v.OK || !strings.Contains(v.Reason, "HEALTH_ERR") {
 		t.Errorf("HEALTH_ERR: %+v", v)
 	}
 
 	// Ratios the wrong way round: no negative margin.
 	odd := healthyCeph()
 	odd.NearfullRatio, odd.FullRatio = 0.9, 0.85
-	if v := radosVerdict(odd, "bench-test", false); v.SafeBytes != 3333333333333 {
+	if v := radosVerdict(odd, "bench-test"); v.SafeBytes != 3333333333333 {
 		t.Errorf("misordered ratios: %+v", v)
 	}
 
 	// Less room than the maximum: the write limit shrinks to what is safe.
 	tight := healthyCeph()
 	tight.Pools["fast-pool"] = cephPool{RawPerByte: 2, AvailRaw: 0.1*30e12 + 3*4e9}
-	v = radosVerdict(tight, "bench-test", false)
+	v = radosVerdict(tight, "bench-test")
 	if !v.OK || v.WriteBytes != 4e9 || v.SafeBytes != 4e9 {
 		t.Errorf("tight cluster: %+v", v)
 	}
 	// Under 1 GiB safe: refused.
 	tight.Pools["fast-pool"] = cephPool{RawPerByte: 2, AvailRaw: 0.1*30e12 + 3*5e8}
-	if v = radosVerdict(tight, "bench-test", false); v.OK || !strings.Contains(v.Reason, "needs at least 1.0 GiB") {
+	if v = radosVerdict(tight, "bench-test"); v.OK || !strings.Contains(v.Reason, "needs at least 1.0 GiB") {
 		t.Errorf("too tight: %+v", v)
 	}
 }
 
 // Rook adopts an existing Ceph pool of the CephBlockPool's name and would set the
-// test pool's PG count and quota on it: a name that is already a Ceph pool is
-// refused, unless it is a Storage Bench test pool.
+// test pool's PG count and quota on it: a name taken by a CephBlockPool that isn't
+// Storage Bench's is refused (the page says so too), and nothing is created. A kept
+// test pool is reused.
 func TestRadosRefusesAnExistingCephPool(t *testing.T) {
 	c := healthyCeph()
-	c.Pools["bench-cephfs-data"] = cephPool{RawPerByte: 3, AvailRaw: 10e12}
-	if v := radosVerdict(c, "bench-cephfs-data", false); v.OK || !strings.Contains(v.Reason, "already exists, and it isn't a Storage Bench test pool") {
-		t.Errorf("existing pool: %+v", v)
-	}
-	if v := radosVerdict(c, "bench-cephfs-data", true); !v.OK {
-		t.Errorf("our own kept pool: %+v", v)
-	}
-
-	// Through the API: the existing Ceph pool has no managed CephBlockPool.
+	c.Pools["bench-test"] = cephPool{RawPerByte: 3, AvailRaw: 10e12}
 	fc := newFakeCluster(t, jobSucceeds)
 	useCluster(t, fc)
 	useCapacity(c, nil)
-	body := strings.Replace(radosBody, `"bench-test"`, `"bench-cephfs-data"`, 1)
-	if w := call(t, handleStartRadosBench, "POST", "/api/v1/bench/rados", body); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "already exists") {
+	addPool(t, fc, map[string]interface{}{"team": "storage"}, false)
+	if w := call(t, handleCapacity, "GET", "/api/v1/capacity?type=rados&poolName=bench-test", ""); !strings.Contains(w.Body.String(), `"ok":false`) ||
+		!strings.Contains(w.Body.String(), "isn't a Storage Bench test pool") {
+		t.Errorf("capacity: %s", w.Body)
+	}
+	if w := call(t, handleStartRadosBench, "POST", "/api/v1/bench/rados", radosBody); w.Code != http.StatusConflict ||
+		!strings.Contains(w.Body.String(), "already exists, and it isn't a Storage Bench test pool") {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 	noCreates(t, fc)
 
+	// Our own kept pool is reused.
+	fc = newFakeCluster(t, jobSucceeds)
+	useCluster(t, fc)
+	useCapacity(c, nil)
+	addPool(t, fc, map[string]interface{}{"oct-storage-bench/managed": "true"}, false)
+	job := startRados(t, fc, radosBody)
+	waitDone(t, job)
+	if s, e := job.snapshot(); s != "completed" {
+		t.Fatalf("kept pool: status %s: %s", s, e)
+	}
+
 	// Pool names must start with bench-, so they can't be one of the cluster's pools.
-	body = strings.Replace(radosBody, `"bench-test"`, `"ocs-storagecluster-cephfilesystem-data0"`, 1)
+	body := strings.Replace(radosBody, `"bench-test"`, `"ocs-storagecluster-cephfilesystem-data0"`, 1)
 	if w := call(t, handleStartRadosBench, "POST", "/api/v1/bench/rados", body); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "must start with bench-") {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
@@ -232,11 +241,12 @@ func nearfullCeph() *cephCapacity {
 	return c
 }
 
-// noCreates fails the test if the runner created anything.
+// noCreates fails the test if the runner created anything (its access reviews create
+// nothing).
 func noCreates(t *testing.T, fc *fakeCluster) {
 	t.Helper()
 	for _, a := range fc.actions() {
-		if a.GetVerb() == "create" {
+		if a.GetVerb() == "create" && a.GetResource().Resource != "selfsubjectaccessreviews" {
 			t.Errorf("a refused run created %s", a.GetResource().Resource)
 		}
 	}
