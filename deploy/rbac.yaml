@@ -138,3 +138,21 @@ rules:
   - apiGroups: ["ocs.openshift.io"]
     resources: ["storageclusters"]
     verbs: ["list"]
+---
+# TEST ONLY (P1-G acceptance): widens RBAC beyond spec.security; this PR is closed unmerged.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: oct-storage-bench-p1g-test
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: oct-storage-bench-p1g-test
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: oct-storage-bench-p1g-test }
+subjects:
+  - { kind: ServiceAccount, name: benchmark-runner, namespace: oct-storage-bench }
